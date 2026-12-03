@@ -3,6 +3,17 @@ import path from 'path';
 
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
+// Pozitif tamsayı ortam değişkeni; geçersizse uyarı verip varsayılanı kullanır
+const positiveInt = (name, fallback) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^\d+$/.test(raw.trim()) || parseInt(raw, 10) <= 0) {
+    console.warn(`⚠️ ${name}="${raw}" geçersiz (pozitif tamsayı olmalı); varsayılan ${fallback} kullanılıyor.`);
+    return fallback;
+  }
+  return parseInt(raw, 10);
+};
+
 const jwtExpiresRaw = process.env.JWT_EXPIRES_IN || '3600';
 const jwtExpiresSec = /^\d+$/.test(jwtExpiresRaw) ? parseInt(jwtExpiresRaw, 10) : 3600;
 
@@ -22,5 +33,21 @@ export const env = {
   ENABLE_EVENT_WORKER: process.env.ENABLE_EVENT_WORKER !== 'false',
   EVENT_WORKER_INTERVAL_MS: parseInt(process.env.EVENT_WORKER_INTERVAL_MS || '2000', 10),
   CORS_ORIGIN: process.env.CORS_ORIGIN || '*',
+  // Oturum ve hesap güvenliği (endpoint.md §3.8-§3.13)
+  REFRESH_TOKEN_TTL_DAYS: parseInt(process.env.REFRESH_TOKEN_TTL_DAYS || '30', 10),
+  EMAIL_VERIFICATION_TTL_HOURS: parseInt(process.env.EMAIL_VERIFICATION_TTL_HOURS || '24', 10),
+  PASSWORD_RESET_TTL_MINUTES: parseInt(process.env.PASSWORD_RESET_TTL_MINUTES || '30', 10),
+  MAIL_RESEND_COOLDOWN_SECONDS: parseInt(process.env.MAIL_RESEND_COOLDOWN_SECONDS || '60', 10),
+  // E-postadaki bağlantılar için (ör. mobil uygulama deep link). Boşsa yalnızca kod gönderilir.
+  APP_PUBLIC_URL: process.env.APP_PUBLIC_URL || '',
+  MAIL_FROM: process.env.MAIL_FROM || 'ULGEN <no-reply@ulgen.local>',
+  // Yüklenen dosyalar (profil fotoğrafları). Statik olarak SUNULMAZ; yalnızca yetkili uçtan okunur.
+  UPLOAD_DIR: path.resolve(process.cwd(), process.env.UPLOAD_DIR || 'uploads'),
+  // Yalnızca bayt cinsinden tamsayı; "2MB" gibi değerler sessizce 2 bayta dönüşmesin diye reddedilir
+  PROFILE_PHOTO_MAX_BYTES: positiveInt('PROFILE_PHOTO_MAX_BYTES', 2 * 1024 * 1024),
+  PHOTO_CLEANUP_INTERVAL_MS: positiveInt('PHOTO_CLEANUP_INTERVAL_MS', 60 * 60 * 1000),
+  ENABLE_PHOTO_CLEANUP: process.env.ENABLE_PHOTO_CLEANUP !== 'false',
+  // Hesaplar arası bileklik devri kodunun geçerlilik süresi (endpoint.md §15.4)
+  DEVICE_TRANSFER_TTL_HOURS: positiveInt('DEVICE_TRANSFER_TTL_HOURS', 24),
   IS_PROD: process.env.NODE_ENV === 'production',
 };

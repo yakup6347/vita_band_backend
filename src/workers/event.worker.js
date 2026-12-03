@@ -1,112 +1,67 @@
 import pool from '../config/db.js';
 import { env } from '../config/env.js';
+import { withTransaction } from '../utils/db.js';
+import { enqueueEmergencyNotifications } from '../services/event.service.js';
 
-const EVENT_TITLES = {
-  fall: 'Acil Durum: Düşme Algılandı',
-  high_heart_rate: 'Acil Durum: Yüksek Nabız',
-  low_heart_rate: 'Acil Durum: Düşük Nabız',
-  low_spo2: 'Acil Durum: Düşük Oksijen (SpO2)',
-  high_stress: 'Acil Durum: Yüksek Stres',
-};
+const sortBigIntIds = (ids) =>
+  [...new Set(ids.map(String))].sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0));
 
-// Süresi dolmuş pending olayları escalated durumuna geçirir ve acil durum kişilerine bildirim kuyruğuna ekler
+// Süresi dolmuş pending olayları escalated yapar ve acil durum bildirimlerini kuyruğa ekler.
+// Kilit sırası uygulama geneliyle aynıdır (users → events → notifications); böylece ölçüm/olay
+// yazma işlemleriyle ters kilit sırası (deadlock) oluşmaz.
 export const processExpiredPendingEvents = async () => {
-  const connection = await pool.getConnection();
   let escalatedCount = 0;
 
   try {
-    await connection.beginTransaction();
-
-    const [expiredEvents] = await connection.execute(
-      `SELECT e.id, e.user_id, e.event_type, u.full_name
-       FROM events e
-       JOIN users u ON e.user_id = u.id
-       WHERE e.status = 'pending' AND e.deadline_at <= UTC_TIMESTAMP(3)
-       ORDER BY e.deadline_at ASC, e.id ASC
-       LIMIT 20
-       FOR UPDATE SKIP LOCKED`
+    const [candidates] = await pool.execute(
+      `SELECT id, user_id FROM events
+       WHERE status = 'pending' AND deadline_at <= UTC_TIMESTAMP(3)
+       ORDER BY deadline_at ASC, id ASC
+       LIMIT 20`
     );
 
-    for (const evt of expiredEvents) {
-      await connection.execute(
-        `UPDATE events SET status = 'escalated' WHERE id = ? AND status = 'pending'`,
-        [evt.id]
+    for (const cand of candidates) {
+      const [contactUsers] = await pool.execute(
+        'SELECT linked_user_id FROM contacts WHERE user_id = ? AND is_active = TRUE AND linked_user_id IS NOT NULL',
+        [cand.user_id]
       );
+      const userIdsToLock = sortBigIntIds([
+        cand.user_id,
+        ...contactUsers.map((c) => c.linked_user_id),
+      ]);
 
-      // Bekleyen geri sayım bildirimlerini iptal et
-      await connection.execute(
-        `UPDATE notifications
-         SET status = 'cancelled'
-         WHERE event_id = ? AND type = 'countdown' AND status = 'queued'`,
-        [evt.id]
-      );
-
-      // Kullanıcının aktif acil durum kişilerini getir
-      const [contacts] = await connection.execute(
-        `SELECT id, linked_user_id, full_name, phone_number
-         FROM contacts
-         WHERE user_id = ? AND is_active = TRUE
-         ORDER BY priority ASC, id ASC`,
-        [evt.user_id]
-      );
-
-      const title = EVENT_TITLES[evt.event_type] || 'Acil Durum Uyarısı';
-      const message = `${evt.full_name} için acil durum geri sayımı tamamlandı (${evt.event_type}). Lütfen durumunu kontrol edin.`;
-
-      for (const contact of contacts) {
-        // Aynı olay + kişi için tekrar emergency bildirimi oluşturulmasın
-        const [existingNotif] = await connection.execute(
-          `SELECT id FROM notifications
-           WHERE event_id = ? AND recipient_contact_id = ? AND type = 'emergency'
-           LIMIT 1`,
-          [evt.id, contact.id]
-        );
-        if (existingNotif.length > 0) continue;
-
-        if (contact.linked_user_id) {
-          await connection.execute(
-            `INSERT INTO notifications (
-               event_id, recipient_user_id, recipient_contact_id, title, message, type, channel, status
-             ) VALUES (?, ?, ?, ?, ?, 'emergency', 'push', 'queued')`,
-            [evt.id, contact.linked_user_id, contact.id, title, message]
-          );
-        } else if (contact.phone_number) {
-          await connection.execute(
-            `INSERT INTO notifications (
-               event_id, recipient_user_id, recipient_contact_id, title, message, type, channel, status
-             ) VALUES (?, NULL, ?, ?, ?, 'emergency', 'sms', 'queued')`,
-            [evt.id, contact.id, title, message]
-          );
+      const didEscalate = await withTransaction(async (conn) => {
+        for (const uid of userIdsToLock) {
+          const mode = uid === String(cand.user_id) ? 'FOR UPDATE' : 'FOR SHARE';
+          await conn.execute(`SELECT id FROM users WHERE id = ? ${mode}`, [uid]);
         }
-      }
 
-      // Kullanıcının kendisine de emergency bildirimi (eğer hiçbir acil kişi yoksa veya bilgi amaçlı)
-      const [existingSelf] = await connection.execute(
-        `SELECT id FROM notifications
-         WHERE event_id = ? AND recipient_user_id = ? AND recipient_contact_id IS NULL AND type = 'emergency'
-         LIMIT 1`,
-        [evt.id, evt.user_id]
-      );
-      if (existingSelf.length === 0) {
-        await connection.execute(
-          `INSERT INTO notifications (
-             event_id, recipient_user_id, recipient_contact_id, title, message, type, channel, status
-           ) VALUES (?, ?, NULL, ?, ?, 'emergency', 'push', 'queued')`,
-          [evt.id, evt.user_id, title, 'Acil durum geri sayımı doldu ve olay yükseltildi.']
+        const [rows] = await conn.execute(
+          `SELECT * FROM events
+           WHERE id = ? AND status = 'pending' AND deadline_at <= UTC_TIMESTAMP(3)
+           FOR UPDATE SKIP LOCKED`,
+          [cand.id]
         );
-      }
+        if (rows.length === 0) return false;
 
-      escalatedCount += 1;
+        const evt = rows[0];
+        await conn.execute("UPDATE events SET status = 'escalated' WHERE id = ? AND status = 'pending'", [evt.id]);
+        await conn.execute(
+          `UPDATE notifications SET status = 'cancelled'
+           WHERE event_id = ? AND type = 'countdown' AND status = 'queued'`,
+          [evt.id]
+        );
+        await enqueueEmergencyNotifications(conn, evt);
+        return true;
+      });
+
+      if (didEscalate) escalatedCount += 1;
     }
 
-    await connection.commit();
     return escalatedCount;
   } catch (err) {
-    await connection.rollback();
     console.error('❌ [EventWorker] Hata:', err.message);
     return 0;
-  } finally {
-    connection.release();
   }
 };
 

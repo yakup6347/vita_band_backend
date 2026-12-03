@@ -1,574 +1,716 @@
-import crypto from 'crypto';
 import pool from '../config/db.js';
 import { AppError } from '../middlewares/error.middleware.js';
-import { ERROR_CODES, HTTP_STATUS } from '../constants/index.js';
 import {
-  parsePagination,
-  toBool,
-  toIsoUtc,
-  toNum,
-  toStringId,
-} from '../utils/apiResponse.js';
-import { formatDevice } from './device.service.js';
-import { EventService } from './event.service.js';
+  ERROR_CODES,
+  HTTP_STATUS,
+  MAX_CONFIG_VERSION,
+  MAX_FLUTTER_MEASUREMENT_BATCH,
+  MAX_IMPACT_G,
+  MAX_MEASUREMENT_BATCH,
+  MAX_STRESS_INDEX,
+  MAX_UINT32,
+  TIME_RULES,
+} from '../constants/index.js';
+import { isIdString, parsePagination, toBool, toIsoUtc, toNum, toStringId } from '../utils/apiResponse.js';
+import { withTransaction } from '../utils/db.js';
+import {
+  FieldErrors,
+  readActivityCode,
+  readBinaryFlag,
+  readBoolean,
+  readClientTimestamp,
+  readNullableSensorNumber,
+  readNumber,
+  readString,
+  readValidatedValue,
+} from '../utils/validation.js';
+import { lockUserRow } from './assignment.helpers.js';
+import { isConnected } from './device.service.js';
+import { EventService, buildServerEventKey } from './event.service.js';
 
 export const formatMeasurement = (row) => ({
   id: toStringId(row.id),
   device_id: toStringId(row.device_id),
+  profile_id: toStringId(row.profile_id),
   sample_id: row.sample_id,
   measured_at: toIsoUtc(row.measured_at),
   received_at: toIsoUtc(row.received_at),
+  activity_code: row.activity_code ?? null,
+  config_version: toNum(row.config_version),
   heart_rate_bpm: toNum(row.heart_rate_bpm),
-  spo2_percent: toNum(row.spo2_percent),
-  gsr_raw: toNum(row.gsr_raw),
-  stress_index: toNum(row.stress_index),
-  movement: row.movement,
-  wear_detected: toBool(row.wear_detected),
   heart_rate_valid: toBool(row.heart_rate_valid),
+  spo2_percent: toNum(row.spo2_percent),
   spo2_valid: toBool(row.spo2_valid),
+  gsr_change_pct: toNum(row.gsr_change_pct),
+  gsr_baseline_valid: toBool(row.gsr_baseline_valid),
+  gsr_raw: toNum(row.gsr_raw),
   gsr_valid: toBool(row.gsr_valid),
+  stress_index: toNum(row.stress_index),
   stress_valid: toBool(row.stress_valid),
+  fall_candidate: toBool(row.fall_candidate),
+  fall_detected: toBool(row.fall_detected),
+  impact_g: toNum(row.impact_g),
+  severity_level: toNum(row.severity_level),
+  movement: row.movement ?? null,
+  wear_detected: toBool(row.wear_detected),
 });
 
-const normalizeNullableNumber = (val) => {
-  if (val === null || val === undefined) return null;
-  const num = Number(val);
-  if (!Number.isFinite(num)) return NaN;
-  return num;
+// DECIMAL sütunlarına yazılacak değerlerin veritabanı hassasiyetine yuvarlanması (-0 → 0)
+const roundTo = (factor) => (v) => (v === null ? null : Math.round(v * factor) / factor || 0);
+const round2 = roundTo(100);
+const round3 = roundTo(1000);
+const round4 = roundTo(10000);
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined;
+
+// İsteğe bağlı geçerlilik bayrağı gönderildiyse değerle çelişmediğini doğrular
+const verifyOptionalFlag = (errors, item, flagField, expectedValid, { allowNumeric, valueReady, label, index }) => {
+  if (!hasOwn(item, flagField)) return;
+  const given = readBinaryFlag(errors, item, flagField, { allowNumeric, index });
+  if (given !== undefined && valueReady && given !== expectedValid) {
+    errors.add(
+      flagField,
+      expectedValid
+        ? `${label} dolu iken ${flagField} true olmalıdır.`
+        : `${label} null iken ${flagField} false olmalıdır.`,
+      index
+    );
+  }
 };
 
-const buildEventKey = (sampleId, eventType) => {
-  const raw = `${sampleId}-${eventType}`;
-  if (raw.length <= 64) return raw;
-  const hash = crypto.createHash('sha1').update(raw).digest('hex').slice(0, 12);
-  return `${sampleId.slice(0, 40)}-${hash}`;
+// Genişletilmiş (opsiyonel) ölçüm alanları: gönderilmeyen alan null kalır, bilinmeyen kalite uydurulmaz.
+const readExtendedFields = (
+  errors,
+  item,
+  { gsrBaselineValid, gsrChangePct, gsrReady, allowNumericFlags, index } = {}
+) => {
+  const fallDetected = readBinaryFlag(errors, item, 'fall_detected', {
+    optional: true,
+    allowNumeric: allowNumericFlags,
+    index,
+  });
+  const impactRes = readNullableSensorNumber(errors, item, 'impact_g', {
+    min: 0,
+    max: MAX_IMPACT_G,
+    optional: true,
+    index,
+  });
+  const gsrRawRes = readNullableSensorNumber(errors, item, 'gsr_raw', {
+    min: 0,
+    max: MAX_UINT32,
+    integer: true,
+    optional: true,
+    index,
+  });
+  const stressRes = readNullableSensorNumber(errors, item, 'stress_index', {
+    min: 0,
+    max: MAX_STRESS_INDEX,
+    optional: true,
+    index,
+  });
+  const movement = readString(errors, item, 'movement', { min: 1, max: 32, optional: true, index });
+  const wearDetected = readBinaryFlag(errors, item, 'wear_detected', {
+    optional: true,
+    allowNumeric: allowNumericFlags,
+    index,
+  });
+
+  const gsrRaw = gsrRawRes.value ?? null;
+  const stressIndex = round3(stressRes.value ?? null);
+  const gsrValid = gsrRaw !== null || Boolean(gsrBaselineValid && gsrChangePct !== null && gsrChangePct !== undefined);
+  const stressValid = stressIndex !== null;
+
+  verifyOptionalFlag(errors, item, 'gsr_valid', gsrValid, {
+    allowNumeric: allowNumericFlags,
+    valueReady: gsrRawRes.value !== undefined && gsrReady,
+    label: 'gsr_raw/gsr_change',
+    index,
+  });
+  verifyOptionalFlag(errors, item, 'stress_valid', stressValid, {
+    allowNumeric: allowNumericFlags,
+    valueReady: stressRes.value !== undefined,
+    label: 'stress_index',
+    index,
+  });
+
+  return {
+    fallDetected: fallDetected ?? null,
+    impactG: round4(impactRes.value ?? null),
+    gsrRaw,
+    gsrValid,
+    stressIndex,
+    stressValid,
+    movement: movement ?? null,
+    wearDetected: wearDetected ?? null,
+  };
 };
 
-const nearlyEqual = (a, b) => {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
-  return Math.abs(Number(a) - Number(b)) < 0.001;
-};
+// v1.2 ucu (/me/devices/:deviceId/measurements): geçerlilik bayraklı tam doğrulama + opsiyonel genişletilmiş alanlar
+const validateLegacyItem = (errors, item, index, now) => {
+  if (!isPlainObject(item)) {
+    errors.add('measurements', 'Her öğe bir JSON nesnesi olmalıdır.', index);
+    return null;
+  }
+  const opt = { index };
+  const sampleId = readString(errors, item, 'sample_id', { max: 64, index });
+  const measuredAt = readClientTimestamp(errors, item, 'measured_at', { index, now });
+  const activityCode = readActivityCode(errors, item, 'activity_code', opt);
 
-const isSameMeasurementPayload = (existingRow, incoming) => {
-  const existingTime = new Date(existingRow.measured_at).getTime();
-  const incomingTime = incoming.measuredAt.getTime();
-  if (Math.abs(existingTime - incomingTime) > 1) return false;
-
-  return (
-    nearlyEqual(existingRow.heart_rate_bpm, incoming.heartRateBpm) &&
-    nearlyEqual(existingRow.spo2_percent, incoming.spo2Percent) &&
-    nearlyEqual(existingRow.gsr_raw, incoming.gsrRaw) &&
-    nearlyEqual(existingRow.stress_index, incoming.stressIndex) &&
-    existingRow.movement === incoming.movement &&
-    toBool(existingRow.wear_detected) === incoming.wearDetected &&
-    toBool(existingRow.heart_rate_valid) === incoming.heartRateValid &&
-    toBool(existingRow.spo2_valid) === incoming.spo2Valid &&
-    toBool(existingRow.gsr_valid) === incoming.gsrValid &&
-    toBool(existingRow.stress_valid) === incoming.stressValid
-  );
-};
-
-export class MeasurementService {
-  static async recordMeasurement(device, body) {
-    const sampleId = typeof body.sample_id === 'string' ? body.sample_id.trim() : '';
-    if (!sampleId || sampleId.length > 64) {
-      throw new AppError(
-        'Geçerli bir sample_id (1-64 karakter) zorunludur.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-
-    if (!body.measured_at) {
-      throw new AppError(
-        'measured_at (ISO 8601 UTC tarih) zorunludur.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-
-    const measuredAt = new Date(body.measured_at);
-    if (Number.isNaN(measuredAt.getTime())) {
-      throw new AppError(
-        'measured_at geçerli bir tarih olmalıdır.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-
-    const heartRateBpm = normalizeNullableNumber(body.heart_rate_bpm);
-    const spo2Percent = normalizeNullableNumber(body.spo2_percent);
-    const gsrRaw = normalizeNullableNumber(body.gsr_raw);
-    const stressIndex = normalizeNullableNumber(body.stress_index);
-
-    if (
-      Number.isNaN(heartRateBpm) ||
-      Number.isNaN(spo2Percent) ||
-      Number.isNaN(gsrRaw) ||
-      Number.isNaN(stressIndex)
-    ) {
-      throw new AppError(
-        'Sensör ölçüm alanları sayısal değer veya null olmalıdır.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-
-    if (spo2Percent !== null && (spo2Percent < 0 || spo2Percent > 100)) {
-      throw new AppError(
-        'spo2_percent 0 ile 100 arasında olmalıdır.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-
-    if (gsrRaw !== null && (!Number.isInteger(gsrRaw) || gsrRaw < 0)) {
-      throw new AppError(
-        'gsr_raw negatif olmayan tam sayı olmalıdır.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-
-    const movement =
-      typeof body.movement === 'string' && body.movement.trim()
-        ? body.movement.trim().slice(0, 32)
-        : 'unknown';
-
-    const wearDetected =
-      body.wear_detected === null || body.wear_detected === undefined
-        ? null
-        : Boolean(body.wear_detected);
-
-    const heartRateValid = Boolean(body.heart_rate_valid);
-    const spo2Valid = Boolean(body.spo2_valid);
-    const gsrValid = Boolean(body.gsr_valid);
-    const stressValid = Boolean(body.stress_valid);
-
-    if (
-      (heartRateValid && heartRateBpm === null) ||
-      (spo2Valid && spo2Percent === null) ||
-      (gsrValid && gsrRaw === null) ||
-      (stressValid && stressIndex === null)
-    ) {
-      throw new AppError(
-        'Geçerli (*_valid = true) işaretlenen sensör ölçüm değeri null olamaz.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-
-    const incoming = {
-      measuredAt,
-      heartRateBpm,
-      spo2Percent,
-      gsrRaw,
-      stressIndex,
-      movement,
-      wearDetected,
-      heartRateValid,
-      spo2Valid,
-      gsrValid,
-      stressValid,
-    };
-
-    const connection = await pool.getConnection();
-    try {
-      await connection.beginTransaction();
-
-      // Aynı (device_id, sample_id) varsa idempotent veya çakışma kontrolü yap
-      const [existing] = await connection.execute(
-        'SELECT * FROM measurements WHERE device_id = ? AND sample_id = ? LIMIT 1',
-        [device.id, sampleId]
-      );
-
-      if (existing.length > 0) {
-        const row = existing[0];
-        if (!isSameMeasurementPayload(row, incoming)) {
-          throw new AppError(
-            'Bu sample_id daha önce farklı sensör verileriyle kaydedilmiş.',
-            HTTP_STATUS.CONFLICT,
-            ERROR_CODES.CONFLICT
-          );
-        }
-        await connection.commit();
-        return {
-          created: false,
-          measurement: {
-            measurement_id: toStringId(row.id),
-            device_id: toStringId(row.device_id),
-            sample_id: row.sample_id,
-            measured_at: toIsoUtc(row.measured_at),
-            received_at: toIsoUtc(row.received_at),
-          },
-        };
-      }
-
-      const [insertRes] = await connection.execute(
-        `INSERT INTO measurements (
-           device_id, sample_id, measured_at,
-           heart_rate_bpm, spo2_percent, gsr_raw, stress_index,
-           movement, wear_detected,
-           heart_rate_valid, spo2_valid, gsr_valid, stress_valid
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          device.id,
-          sampleId,
-          measuredAt,
-          heartRateBpm,
-          spo2Percent,
-          gsrRaw,
-          stressIndex,
-          movement,
-          wearDetected === null ? null : wearDetected ? 1 : 0,
-          heartRateValid ? 1 : 0,
-          spo2Valid ? 1 : 0,
-          gsrValid ? 1 : 0,
-          stressValid ? 1 : 0,
-        ]
-      );
-
-      const measurementId = insertRes.insertId;
-
-      await connection.execute(
-        `UPDATE devices
-         SET is_active = TRUE, last_seen_at = UTC_TIMESTAMP()
-         WHERE id = ?`,
-        [device.id]
-      );
-
-      // Eşik değerlendirmesi ve acil durum olayı oluşturma
-      await this.evaluateThresholdsAndCreateEvents(connection, {
-        userId: device.user_id,
-        deviceId: device.id,
-        measurementId,
-        sampleId,
-        measuredAt,
-        heartRateBpm,
-        spo2Percent,
-        stressIndex,
-        movement,
-        heartRateValid,
-        spo2Valid,
-        stressValid,
-        fallDetected: body.fall_detected === true,
-        impactG:
-          body.impact_g !== undefined && body.impact_g !== null
-            ? Number(body.impact_g)
-            : null,
-      });
-
-      const [savedRows] = await connection.execute(
-        'SELECT id, device_id, sample_id, measured_at, received_at FROM measurements WHERE id = ? LIMIT 1',
-        [measurementId]
-      );
-
-      await connection.commit();
-
-      const saved = savedRows[0];
-      return {
-        created: true,
-        measurement: {
-          measurement_id: toStringId(saved.id),
-          device_id: toStringId(saved.device_id),
-          sample_id: saved.sample_id,
-          measured_at: toIsoUtc(saved.measured_at),
-          received_at: toIsoUtc(saved.received_at),
-        },
-      };
-    } catch (err) {
-      await connection.rollback();
-      throw err;
-    } finally {
-      connection.release();
-    }
+  let configVersion = null;
+  if (item.config_version === undefined) errors.add('config_version', 'Zorunlu alan (bilinmiyorsa null).', index);
+  else if (item.config_version !== null) {
+    configVersion = readNumber(errors, item, 'config_version', { min: 1, max: MAX_CONFIG_VERSION, integer: true, index });
   }
 
-  static async evaluateThresholdsAndCreateEvents(connection, ctx) {
-    const [threshRows] = await connection.execute(
-      'SELECT * FROM thresholds WHERE user_id = ? LIMIT 1',
-      [ctx.userId]
-    );
+  const hr = readValidatedValue(errors, item, 'heart_rate_bpm', 'heart_rate_valid', { min: 30, max: 250, index });
+  const spo2 = readValidatedValue(errors, item, 'spo2_percent', 'spo2_valid', { min: 0, max: 100, index });
+  const gsr = readValidatedValue(errors, item, 'gsr_change_pct', 'gsr_baseline_valid', { min: 0, max: 999, index });
+  const fallCandidate = readBoolean(errors, item, 'fall_candidate', opt);
+  const severity = readNumber(errors, item, 'severity_level', { min: 0, max: 2, integer: true, index });
+  const ext = readExtendedFields(errors, item, {
+    gsrBaselineValid: gsr.valid,
+    gsrChangePct: gsr.value,
+    gsrReady: gsr.value !== undefined && gsr.valid !== undefined,
+    allowNumericFlags: false,
+    index,
+  });
 
-    const thresh = threshRows[0];
-    const triggeredTypes = [];
+  return {
+    sampleId,
+    measuredAt,
+    activityCode,
+    configVersion,
+    heartRateBpm: round2(hr.value ?? null),
+    heartRateValid: hr.valid,
+    spo2Percent: round2(spo2.value ?? null),
+    spo2Valid: spo2.valid,
+    gsrChangePct: round2(gsr.value ?? null),
+    gsrBaselineValid: gsr.valid,
+    fallCandidate,
+    severityLevel: severity,
+    ...ext,
+  };
+};
 
-    const isFallByFlag = ctx.fallDetected || ctx.movement === 'fall';
-    const isFallByImpact =
-      thresh &&
-      Number(thresh.is_enabled) === 1 &&
-      thresh.fall_impact_threshold_g !== null &&
-      ctx.impactG !== null &&
-      Number.isFinite(ctx.impactG) &&
-      ctx.impactG >= Number(thresh.fall_impact_threshold_g);
+// Flutter ucu (/measurements/batch): öğe bazında doğrulama, kısmi başarı için hata fırlatmaz
+const validateFlutterBatchItem = (item, now) => {
+  if (!isPlainObject(item)) {
+    return { ok: false, sampleId: null, errors: [{ field: 'item', reason: 'Her öğe bir JSON nesnesi olmalıdır.' }] };
+  }
+  const rawSampleId =
+    typeof item.sample_id === 'string' && item.sample_id.trim().length > 0 && item.sample_id.trim().length <= 64
+      ? item.sample_id.trim()
+      : null;
 
-    if (isFallByFlag || isFallByImpact) {
-      triggeredTypes.push('fall');
-    }
+  const e = new FieldErrors();
+  const sampleId = readString(e, item, 'sample_id', { max: 64 });
+  const measuredAt = readClientTimestamp(e, item, 'measured_at', { now });
+  const activityCode = readActivityCode(e, item, 'activity_code', { optional: true });
 
-    if (thresh && Number(thresh.is_enabled) === 1) {
-      if (ctx.heartRateValid && ctx.heartRateBpm !== null) {
-        if (
-          thresh.max_heart_rate_bpm !== null &&
-          ctx.heartRateBpm >= Number(thresh.max_heart_rate_bpm)
-        ) {
-          triggeredTypes.push('high_heart_rate');
-        }
-        if (
-          thresh.min_heart_rate_bpm !== null &&
-          ctx.heartRateBpm <= Number(thresh.min_heart_rate_bpm)
-        ) {
-          triggeredTypes.push('low_heart_rate');
-        }
-      }
+  let configVersion = null;
+  if (item.config_version !== undefined && item.config_version !== null) {
+    configVersion = readNumber(e, item, 'config_version', { min: 1, max: MAX_CONFIG_VERSION, integer: true });
+  }
 
-      if (ctx.spo2Valid && ctx.spo2Percent !== null) {
-        if (
-          thresh.min_spo2_percent !== null &&
-          ctx.spo2Percent <= Number(thresh.min_spo2_percent)
-        ) {
-          triggeredTypes.push('low_spo2');
-        }
-      }
+  const hr = readNullableSensorNumber(e, item, 'heart_rate', { min: 30, max: 250 });
+  const spo2 = readNullableSensorNumber(e, item, 'spo2', { min: 0, max: 100 });
+  const gsr = readNullableSensorNumber(e, item, 'gsr_change', { min: 0, max: 999 });
+  const fallCandidate = readBinaryFlag(e, item, 'fall_candidate');
+  const severity = readNumber(e, item, 'level', { min: 0, max: 2, integer: true });
 
-      if (ctx.stressValid && ctx.stressIndex !== null) {
-        if (
-          thresh.stress_threshold !== null &&
-          ctx.stressIndex >= Number(thresh.stress_threshold)
-        ) {
-          triggeredTypes.push('high_stress');
-        }
-      }
-    }
+  verifyOptionalFlag(e, item, 'heart_rate_valid', hr.valid, {
+    allowNumeric: true,
+    valueReady: hr.value !== undefined,
+    label: 'heart_rate',
+  });
+  verifyOptionalFlag(e, item, 'spo2_valid', spo2.valid, {
+    allowNumeric: true,
+    valueReady: spo2.value !== undefined,
+    label: 'spo2',
+  });
+  verifyOptionalFlag(e, item, 'gsr_baseline_valid', gsr.valid, {
+    allowNumeric: true,
+    valueReady: gsr.value !== undefined,
+    label: 'gsr_change',
+  });
 
-    for (const eventType of triggeredTypes) {
-      await EventService.createPendingEvent(connection, {
-        userId: ctx.userId,
-        deviceId: ctx.deviceId,
-        measurementId: ctx.measurementId,
-        eventKey: buildEventKey(ctx.sampleId, eventType),
+  const ext = readExtendedFields(e, item, {
+    gsrBaselineValid: gsr.valid,
+    gsrChangePct: gsr.value,
+    gsrReady: gsr.value !== undefined,
+    allowNumericFlags: true,
+  });
+
+  if (e.hasErrors) {
+    return { ok: false, sampleId: rawSampleId, errors: e.items };
+  }
+
+  return {
+    ok: true,
+    value: {
+      sampleId,
+      measuredAt,
+      activityCode,
+      configVersion,
+      heartRateBpm: round2(hr.value),
+      heartRateValid: hr.valid,
+      spo2Percent: round2(spo2.value),
+      spo2Valid: spo2.valid,
+      gsrChangePct: round2(gsr.value),
+      gsrBaselineValid: gsr.valid,
+      fallCandidate,
+      severityLevel: severity,
+      ...ext,
+    },
+  };
+};
+
+const sameTol = (tol) => (a, b) => (a === null || b === null ? a === b : Math.abs(Number(a) - Number(b)) < tol);
+const sameNumber2 = sameTol(0.005);
+const sameNumber3 = sameTol(0.0005);
+const sameNumber4 = sameTol(0.00005);
+const sameId = (a, b) =>
+  (a === null || a === undefined ? null : String(a)) === (b === null || b === undefined ? null : String(b));
+
+const isSamePayload = (row, m, profileId) =>
+  sameId(row.profile_id, profileId) &&
+  new Date(toIsoUtc(row.measured_at)).getTime() === m.measuredAt.getTime() &&
+  (row.activity_code ?? null) === m.activityCode &&
+  toNum(row.config_version) === m.configVersion &&
+  sameNumber2(toNum(row.heart_rate_bpm), m.heartRateBpm) &&
+  toBool(row.heart_rate_valid) === m.heartRateValid &&
+  sameNumber2(toNum(row.spo2_percent), m.spo2Percent) &&
+  toBool(row.spo2_valid) === m.spo2Valid &&
+  sameNumber2(toNum(row.gsr_change_pct), m.gsrChangePct) &&
+  toBool(row.gsr_baseline_valid) === m.gsrBaselineValid &&
+  toNum(row.gsr_raw) === m.gsrRaw &&
+  toBool(row.gsr_valid) === m.gsrValid &&
+  sameNumber3(toNum(row.stress_index), m.stressIndex) &&
+  toBool(row.stress_valid) === m.stressValid &&
+  toBool(row.fall_candidate) === m.fallCandidate &&
+  toBool(row.fall_detected) === m.fallDetected &&
+  sameNumber4(toNum(row.impact_g), m.impactG) &&
+  toNum(row.severity_level) === m.severityLevel &&
+  (row.movement ?? null) === m.movement &&
+  toBool(row.wear_detected) === m.wearDetected;
+
+// Sunucunun ölçümden ürettiği yaşamsal değer olayları (endpoint.md §7.2)
+const serverEventTypesFor = (m, t) => {
+  if (!t || Number(t.is_enabled) !== 1 || m.severityLevel !== 2) return [];
+  const types = [];
+  if (m.heartRateValid && t.hr_critical_high_bpm !== null && m.heartRateBpm >= Number(t.hr_critical_high_bpm)) {
+    types.push('high_heart_rate');
+  }
+  if (m.heartRateValid && t.hr_critical_low_bpm !== null && m.heartRateBpm < Number(t.hr_critical_low_bpm)) {
+    types.push('low_heart_rate');
+  }
+  if (m.spo2Valid && t.spo2_critical_low_percent !== null && m.spo2Percent <= Number(t.spo2_critical_low_percent)) {
+    types.push('low_spo2');
+  }
+  return types;
+};
+
+// Ortak ölçüm kaydetme çekirdeği: her iki toplu gönderim ucu aynı kural ve olay mantığını paylaşır.
+const persistMeasurementItem = async (conn, { userId, deviceId, profileId, thresholds, now }, m) => {
+  const [existing] = await conn.execute(
+    'SELECT * FROM measurements WHERE device_id = ? AND sample_id = ? LIMIT 1',
+    [deviceId, m.sampleId]
+  );
+  if (existing.length > 0) {
+    const row = existing[0];
+    return { kind: isSamePayload(row, m, profileId) ? 'duplicate' : 'conflict', row };
+  }
+
+  const [ins] = await conn.execute(
+    `INSERT INTO measurements (
+       device_id, profile_id, sample_id, measured_at, activity_code, config_version,
+       heart_rate_bpm, heart_rate_valid, spo2_percent, spo2_valid,
+       gsr_change_pct, gsr_baseline_valid, gsr_raw, gsr_valid,
+       stress_index, stress_valid, fall_candidate, fall_detected, impact_g,
+       severity_level, movement, wear_detected
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      deviceId,
+      profileId,
+      m.sampleId,
+      m.measuredAt,
+      m.activityCode,
+      m.configVersion,
+      m.heartRateBpm,
+      m.heartRateValid ? 1 : 0,
+      m.spo2Percent,
+      m.spo2Valid ? 1 : 0,
+      m.gsrChangePct,
+      m.gsrBaselineValid ? 1 : 0,
+      m.gsrRaw,
+      m.gsrValid ? 1 : 0,
+      m.stressIndex,
+      m.stressValid ? 1 : 0,
+      m.fallCandidate ? 1 : 0,
+      m.fallDetected === null ? null : m.fallDetected ? 1 : 0,
+      m.impactG,
+      m.severityLevel,
+      m.movement,
+      m.wearDetected === null ? null : m.wearDetected ? 1 : 0,
+    ]
+  );
+  const [[saved]] = await conn.execute('SELECT id, measured_at, received_at FROM measurements WHERE id = ?', [
+    ins.insertId,
+  ]);
+
+  // 10 dakikadan eski (tamponlanmış) ölçümler olay üretmez
+  if (now - m.measuredAt.getTime() <= TIME_RULES.EVENT_FRESHNESS_MS) {
+    for (const eventType of serverEventTypesFor(m, thresholds)) {
+      await EventService.createEvent(conn, {
+        userId,
+        deviceId,
+        measurementId: ins.insertId,
+        eventKey: buildServerEventKey(m.sampleId, eventType),
         eventType,
-        detectedAt: ctx.measuredAt,
+        detectedAt: m.measuredAt,
+        activityCode: m.activityCode,
       });
     }
+  }
+  return { kind: 'created', row: saved };
+};
+
+// last_seen_at yalnızca ileri gider; gelecek zaman damgası şimdiye kırpılır
+const touchDeviceLastSeen = async (conn, deviceId, maxMeasured, now) => {
+  if (maxMeasured === null) return;
+  const seen = new Date(Math.min(maxMeasured.getTime(), now));
+  await conn.execute('UPDATE devices SET last_seen_at = GREATEST(COALESCE(last_seen_at, ?), ?) WHERE id = ?', [
+    seen,
+    seen,
+    deviceId,
+  ]);
+};
+
+const latestValidQuery = (valueCol, validCol) =>
+  `SELECT m.${valueCol} AS value, m.measured_at
+   FROM measurements m JOIN devices d ON m.device_id = d.id
+   WHERE d.user_id = ? AND m.${validCol} = TRUE AND m.${valueCol} IS NOT NULL
+   ORDER BY m.measured_at DESC, m.id DESC LIMIT 1`;
+
+export class MeasurementService {
+  // POST /me/devices/:deviceId/measurements (endpoint.md §4.1 — v1.2 geriye dönük uyumlu uç)
+  static async recordBatch(device, body = {}) {
+    const list = body?.measurements;
+    if (!Array.isArray(list) || list.length < 1 || list.length > MAX_MEASUREMENT_BATCH) {
+      throw new AppError(
+        `measurements 1-${MAX_MEASUREMENT_BATCH} öğeli bir dizi olmalıdır.`,
+        HTTP_STATUS.UNPROCESSABLE_ENTITY,
+        ERROR_CODES.VALIDATION_ERROR,
+        [{ field: 'measurements', reason: 'Dizi boyutu geçersiz.' }]
+      );
+    }
+
+    const now = Date.now();
+    const errors = new FieldErrors();
+    const items = list.map((item, index) => validateLegacyItem(errors, item, index, now));
+    errors.throwIfAny('Sensör verisi doğrulanamadı.');
+
+    return withTransaction(async (conn) => {
+      // Kilit sırası users → devices: eşleştirme/aktarım işlemleriyle tutarlı.
+      const userRow = await lockUserRow(conn, device.user_id);
+      if (!userRow || Number(userRow.is_active) !== 1) {
+        throw new AppError('Kullanıcı hesabı aktif değil.', HTTP_STATUS.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED);
+      }
+      const [deviceNow] = await conn.execute(
+        'SELECT profile_id FROM devices WHERE id = ? AND user_id = ? AND is_active = TRUE AND retired_at IS NULL FOR UPDATE',
+        [device.id, device.user_id]
+      );
+      if (deviceNow.length === 0) {
+        throw new AppError('Cihaz bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
+      }
+      const profileId = deviceNow[0].profile_id;
+      const [thresholdRows] = await conn.execute('SELECT * FROM thresholds WHERE user_id = ? LIMIT 1', [
+        device.user_id,
+      ]);
+      const thresholds = thresholdRows[0];
+
+      const results = [];
+      let maxMeasured = null;
+      for (const m of items) {
+        const { kind, row } = await persistMeasurementItem(
+          conn,
+          { userId: device.user_id, deviceId: device.id, profileId, thresholds, now },
+          m
+        );
+        results.push({
+          sample_id: m.sampleId,
+          status: kind,
+          measurement_id: toStringId(row.id),
+          measured_at: toIsoUtc(row.measured_at),
+          received_at: toIsoUtc(row.received_at),
+        });
+        if (kind === 'created' && (maxMeasured === null || m.measuredAt > maxMeasured)) {
+          maxMeasured = m.measuredAt;
+        }
+      }
+
+      await touchDeviceLastSeen(conn, device.id, maxMeasured, now);
+      const count = (s) => results.filter((r) => r.status === s).length;
+      return {
+        device_id: device.id,
+        created_count: count('created'),
+        duplicate_count: count('duplicate'),
+        conflict_count: count('conflict'),
+        results,
+      };
+    });
+  }
+
+  // POST /measurements/batch (endpoint.md §4.4 — Flutter toplu ölçüm, kısmi başarı)
+  static async recordProfileBatch(userId, body = {}) {
+    if (!isPlainObject(body)) {
+      throw new AppError('İstek gövdesi bir JSON nesnesi olmalıdır.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
+    }
+
+    const e = new FieldErrors();
+    if (body.profile_id === undefined || body.profile_id === null) e.add('profile_id', 'Zorunlu alan.');
+    else if (!isIdString(body.profile_id)) e.add('profile_id', 'Pozitif bir kimlik olmalıdır.');
+
+    if (body.device_id === undefined || body.device_id === null) e.add('device_id', 'Zorunlu alan.');
+    else if (!isIdString(body.device_id)) e.add('device_id', 'Pozitif bir kimlik olmalıdır.');
+
+    if (
+      !Array.isArray(body.measurements) ||
+      body.measurements.length < 1 ||
+      body.measurements.length > MAX_FLUTTER_MEASUREMENT_BATCH
+    ) {
+      e.add('measurements', `1-${MAX_FLUTTER_MEASUREMENT_BATCH} öğeli bir dizi olmalıdır.`);
+    }
+    e.throwIfAny('Toplu ölçüm isteği doğrulanamadı.');
+
+    const profileId = String(body.profile_id);
+    const deviceId = String(body.device_id);
+    const now = Date.now();
+    const parsedItems = body.measurements.map((item) => validateFlutterBatchItem(item, now));
+
+    return withTransaction(async (conn) => {
+      // Kilit sırası: users → devices → profiles
+      const userRow = await lockUserRow(conn, userId);
+      if (!userRow || Number(userRow.is_active) !== 1) {
+        throw new AppError('Kullanıcı hesabı aktif değil.', HTTP_STATUS.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED);
+      }
+
+      const [devRows] = await conn.execute(
+        'SELECT id, profile_id FROM devices WHERE id = ? AND user_id = ? AND is_active = TRUE AND retired_at IS NULL FOR UPDATE',
+        [deviceId, userId]
+      );
+      if (devRows.length === 0) {
+        throw new AppError('Bileklik bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
+      }
+
+      const [profRows] = await conn.execute(
+        'SELECT id FROM profiles WHERE id = ? AND user_id = ? AND deleted_at IS NULL FOR SHARE',
+        [profileId, userId]
+      );
+      if (profRows.length === 0) {
+        throw new AppError('Profil bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
+      }
+
+      if (devRows[0].profile_id === null || String(devRows[0].profile_id) !== profileId) {
+        throw new AppError(
+          'Bu bileklik belirtilen profile atanmış değil.',
+          HTTP_STATUS.CONFLICT,
+          ERROR_CODES.CONFLICT
+        );
+      }
+
+      const [thresholdRows] = await conn.execute('SELECT * FROM thresholds WHERE user_id = ? LIMIT 1', [userId]);
+      const thresholds = thresholdRows[0];
+
+      const results = [];
+      let maxMeasured = null;
+      for (const parsed of parsedItems) {
+        if (!parsed.ok) {
+          results.push({
+            sample_id: parsed.sampleId,
+            status: 'failed',
+            measurement_id: null,
+            error: parsed.errors,
+          });
+          continue;
+        }
+        const m = parsed.value;
+        const { kind, row } = await persistMeasurementItem(
+          conn,
+          { userId, deviceId, profileId, thresholds, now },
+          m
+        );
+        if (kind === 'created') {
+          results.push({
+            sample_id: m.sampleId,
+            status: 'saved',
+            measurement_id: toStringId(row.id),
+          });
+          if (maxMeasured === null || m.measuredAt > maxMeasured) maxMeasured = m.measuredAt;
+        } else if (kind === 'duplicate') {
+          results.push({
+            sample_id: m.sampleId,
+            status: 'duplicate',
+            measurement_id: toStringId(row.id),
+          });
+        } else {
+          results.push({
+            sample_id: m.sampleId,
+            status: 'failed',
+            measurement_id: toStringId(row.id),
+            error: [
+              {
+                field: 'sample_id',
+                reason: 'Aynı sample_id farklı ölçüm verisiyle veya farklı profil altında zaten kayıtlı.',
+              },
+            ],
+          });
+        }
+      }
+
+      await touchDeviceLastSeen(conn, deviceId, maxMeasured, now);
+      const count = (s) => results.filter((r) => r.status === s).length;
+      return {
+        profile_id: profileId,
+        device_id: deviceId,
+        total_count: results.length,
+        saved_count: count('saved'),
+        duplicate_count: count('duplicate'),
+        failed_count: count('failed'),
+        results,
+      };
+    });
   }
 
   static async getLastValidValues(userId) {
-    const [hrRows] = await pool.execute(
-      `SELECT m.heart_rate_bpm, m.measured_at
-       FROM measurements m
-       JOIN devices d ON m.device_id = d.id
-       WHERE d.user_id = ? AND m.heart_rate_valid = TRUE AND m.heart_rate_bpm IS NOT NULL
-       ORDER BY m.measured_at DESC, m.id DESC
-       LIMIT 1`,
-      [userId]
-    );
-
-    const [spo2Rows] = await pool.execute(
-      `SELECT m.spo2_percent, m.measured_at
-       FROM measurements m
-       JOIN devices d ON m.device_id = d.id
-       WHERE d.user_id = ? AND m.spo2_valid = TRUE AND m.spo2_percent IS NOT NULL
-       ORDER BY m.measured_at DESC, m.id DESC
-       LIMIT 1`,
-      [userId]
-    );
-
-    const [gsrRows] = await pool.execute(
-      `SELECT m.gsr_raw, m.measured_at
-       FROM measurements m
-       JOIN devices d ON m.device_id = d.id
-       WHERE d.user_id = ? AND m.gsr_valid = TRUE AND m.gsr_raw IS NOT NULL
-       ORDER BY m.measured_at DESC, m.id DESC
-       LIMIT 1`,
-      [userId]
-    );
-
-    const [stressRows] = await pool.execute(
-      `SELECT m.stress_index, m.measured_at
-       FROM measurements m
-       JOIN devices d ON m.device_id = d.id
-       WHERE d.user_id = ? AND m.stress_valid = TRUE AND m.stress_index IS NOT NULL
-       ORDER BY m.measured_at DESC, m.id DESC
-       LIMIT 1`,
-      [userId]
-    );
-
-    return {
-      heart_rate_bpm: hrRows[0]
-        ? {
-            value: toNum(hrRows[0].heart_rate_bpm),
-            measured_at: toIsoUtc(hrRows[0].measured_at),
-          }
-        : null,
-      spo2_percent: spo2Rows[0]
-        ? {
-            value: toNum(spo2Rows[0].spo2_percent),
-            measured_at: toIsoUtc(spo2Rows[0].measured_at),
-          }
-        : null,
-      gsr_raw: gsrRows[0]
-        ? {
-            value: toNum(gsrRows[0].gsr_raw),
-            measured_at: toIsoUtc(gsrRows[0].measured_at),
-          }
-        : null,
-      stress_index: stressRows[0]
-        ? {
-            value: toNum(stressRows[0].stress_index),
-            measured_at: toIsoUtc(stressRows[0].measured_at),
-          }
-        : null,
+    const pick = async (valueCol, validCol) => {
+      const [rows] = await pool.execute(latestValidQuery(valueCol, validCol), [userId]);
+      return rows[0] ? { value: toNum(rows[0].value), measured_at: toIsoUtc(rows[0].measured_at) } : null;
     };
+    return {
+      heart_rate_bpm: await pick('heart_rate_bpm', 'heart_rate_valid'),
+      spo2_percent: await pick('spo2_percent', 'spo2_valid'),
+      gsr_change_pct: await pick('gsr_change_pct', 'gsr_baseline_valid'),
+    };
+  }
+
+  static async getLatestRow(userId) {
+    const [rows] = await pool.execute(
+      `SELECT m.* FROM measurements m JOIN devices d ON m.device_id = d.id
+       WHERE d.user_id = ? ORDER BY m.measured_at DESC, m.id DESC LIMIT 1`,
+      [userId]
+    );
+    return rows[0];
   }
 
   static async getLatestMeasurement(userId) {
-    const [latestRows] = await pool.execute(
-      `SELECT m.*
-       FROM measurements m
-       JOIN devices d ON m.device_id = d.id
-       WHERE d.user_id = ?
-       ORDER BY m.measured_at DESC, m.id DESC
-       LIMIT 1`,
-      [userId]
-    );
-
-    const lastValid = await this.getLastValidValues(userId);
-
+    const latest = await this.getLatestRow(userId);
     return {
-      measurement: latestRows[0] ? formatMeasurement(latestRows[0]) : null,
-      last_valid: lastValid,
+      measurement: latest ? formatMeasurement(latest) : null,
+      last_valid: await this.getLastValidValues(userId),
     };
   }
 
-  static async getMeasurementHistory(userId, query) {
+  static async getMeasurementHistory(userId, query = {}) {
     const { page, limit, offset } = parsePagination(query);
-    const whereClauses = ['d.user_id = ?'];
+    const where = ['d.user_id = ?'];
     const params = [userId];
 
-    if (query.start_date) {
-      const start = new Date(query.start_date);
-      if (Number.isNaN(start.getTime())) {
-        throw new AppError(
-          'Geçersiz start_date parametresi.',
-          HTTP_STATUS.BAD_REQUEST,
-          ERROR_CODES.BAD_REQUEST
-        );
+    const parseDate = (name) => {
+      const d = new Date(query[name]);
+      if (Number.isNaN(d.getTime())) {
+        throw new AppError(`Geçersiz ${name} parametresi.`, HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
       }
-      whereClauses.push('m.measured_at >= ?');
+      return d;
+    };
+    const start = query.start_date ? parseDate('start_date') : null;
+    const end = query.end_date ? parseDate('end_date') : null;
+    if (start && end && start > end) {
+      throw new AppError('start_date, end_date değerinden sonra olamaz.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
+    }
+    if (start) {
+      where.push('m.measured_at >= ?');
       params.push(start);
     }
-
-    if (query.end_date) {
-      const end = new Date(query.end_date);
-      if (Number.isNaN(end.getTime())) {
-        throw new AppError(
-          'Geçersiz end_date parametresi.',
-          HTTP_STATUS.BAD_REQUEST,
-          ERROR_CODES.BAD_REQUEST
-        );
-      }
-      whereClauses.push('m.measured_at <= ?');
+    if (end) {
+      where.push('m.measured_at <= ?');
       params.push(end);
     }
+    if (query.device_id !== undefined) {
+      if (!isIdString(query.device_id)) {
+        throw new AppError('Geçersiz device_id parametresi.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
+      }
+      where.push('m.device_id = ?');
+      params.push(query.device_id);
+    }
+    const whereSql = where.join(' AND ');
 
-    const whereSql = whereClauses.join(' AND ');
-
-    const [countRows] = await pool.execute(
-      `SELECT COUNT(*) AS total
-       FROM measurements m
-       JOIN devices d ON m.device_id = d.id
-       WHERE ${whereSql}`,
+    const [[{ total }]] = await pool.execute(
+      `SELECT COUNT(*) AS total FROM measurements m JOIN devices d ON m.device_id = d.id WHERE ${whereSql}`,
       params
     );
-
-    const total = Number(countRows[0].total);
-    const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
-
     const [rows] = await pool.query(
-      `SELECT m.*
-       FROM measurements m
-       JOIN devices d ON m.device_id = d.id
-       WHERE ${whereSql}
-       ORDER BY m.measured_at DESC, m.id DESC
-       LIMIT ? OFFSET ?`,
+      `SELECT m.* FROM measurements m JOIN devices d ON m.device_id = d.id
+       WHERE ${whereSql} ORDER BY m.measured_at DESC, m.id DESC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
 
+    const totalNum = Number(total);
     return {
       measurements: rows.map(formatMeasurement),
-      pagination: {
-        page,
-        limit,
-        total,
-        total_pages: totalPages,
-      },
+      pagination: { page, limit, total: totalNum, total_pages: totalNum === 0 ? 0 : Math.ceil(totalNum / limit) },
     };
   }
 
   static async getHealthSummary(userId) {
-    const [latestRows] = await pool.execute(
-      `SELECT m.*
-       FROM measurements m
-       JOIN devices d ON m.device_id = d.id
-       WHERE d.user_id = ?
-       ORDER BY m.measured_at DESC, m.id DESC
-       LIMIT 1`,
-      [userId]
-    );
-
+    const latest = await this.getLatestRow(userId);
     const [deviceRows] = await pool.execute(
-      `SELECT id, name, battery_level, is_active, last_seen_at, created_at, updated_at
-       FROM devices
-       WHERE user_id = ?
-       ORDER BY is_active DESC, last_seen_at DESC, id DESC
-       LIMIT 1`,
+      `SELECT id, name, battery_level, active_activity_code, last_seen_at, created_at, updated_at
+       FROM devices WHERE user_id = ? AND is_active = TRUE AND retired_at IS NULL
+       ORDER BY last_seen_at IS NULL, last_seen_at DESC, id DESC LIMIT 1`,
       [userId]
     );
-
-    const [eventCountRows] = await pool.execute(
-      `SELECT COUNT(*) AS active_count
-       FROM events
-       WHERE user_id = ? AND status IN ('pending', 'escalated')`,
+    const [[{ active_count: activeCount }]] = await pool.execute(
+      `SELECT COUNT(*) AS active_count FROM events
+       WHERE user_id = ? AND is_test = FALSE AND status IN ('pending', 'escalated')`,
       [userId]
     );
-
-    const latest = latestRows[0];
-    const lastValid = await this.getLastValidValues(userId);
     const dev = deviceRows[0];
 
     return {
       user_id: toStringId(userId),
       latest_measurement: latest
         ? {
+            profile_id: toStringId(latest.profile_id),
             heart_rate_bpm: toNum(latest.heart_rate_bpm),
-            spo2_percent: toNum(latest.spo2_percent),
-            gsr_raw: toNum(latest.gsr_raw),
-            stress_index: toNum(latest.stress_index),
-            movement: latest.movement,
-            wear_detected: toBool(latest.wear_detected),
             heart_rate_valid: toBool(latest.heart_rate_valid),
+            spo2_percent: toNum(latest.spo2_percent),
             spo2_valid: toBool(latest.spo2_valid),
-            gsr_valid: toBool(latest.gsr_valid),
-            stress_valid: toBool(latest.stress_valid),
+            gsr_change_pct: toNum(latest.gsr_change_pct),
+            gsr_baseline_valid: toBool(latest.gsr_baseline_valid),
+            fall_candidate: toBool(latest.fall_candidate),
+            fall_detected: toBool(latest.fall_detected),
+            impact_g: toNum(latest.impact_g),
+            severity_level: toNum(latest.severity_level),
+            activity_code: latest.activity_code ?? null,
             measured_at: toIsoUtc(latest.measured_at),
             received_at: toIsoUtc(latest.received_at),
           }
         : null,
-      last_valid_measurement: lastValid,
+      last_valid: await this.getLastValidValues(userId),
       device: dev
         ? {
             id: toStringId(dev.id),
             name: dev.name,
             battery_level: toNum(dev.battery_level),
-            is_active: toBool(dev.is_active),
+            active_activity_code: dev.active_activity_code ?? null,
             last_seen_at: toIsoUtc(dev.last_seen_at),
+            is_connected: isConnected(dev.last_seen_at),
             created_at: toIsoUtc(dev.created_at),
             updated_at: toIsoUtc(dev.updated_at),
           }
         : null,
-      active_event_count: Number(eventCountRows[0].active_count),
+      active_event_count: Number(activeCount),
     };
   }
 }

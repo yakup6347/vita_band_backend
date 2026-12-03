@@ -2,6 +2,7 @@ import app from './app.js';
 import { env } from './config/env.js';
 import { testDatabaseConnection, pool } from './config/db.js';
 import { startEventWorker, stopEventWorker } from './workers/event.worker.js';
+import { startPhotoCleanup, stopPhotoCleanup } from './workers/photo.cleanup.js';
 
 const startServer = async () => {
   const dbReady = await testDatabaseConnection();
@@ -10,6 +11,7 @@ const startServer = async () => {
   }
 
   startEventWorker();
+  startPhotoCleanup();
 
   const server = app.listen(env.PORT, () => {
     console.log('=================================================');
@@ -26,6 +28,7 @@ const startServer = async () => {
   const shutdown = async (signal) => {
     console.log(`\n🛑 ${signal} sinyali alındı. Sunucu kapatılıyor...`);
     stopEventWorker();
+    stopPhotoCleanup();
     server.close(async () => {
       await pool.end();
       console.log('✅ Veritabanı havuzu ve sunucu kapatıldı.');

@@ -154,19 +154,24 @@ export class AccessService {
       );
     }
 
-    if (action === 'accept') {
-      await pool.execute(
-        `UPDATE access_permissions
-         SET status = 'accepted', accepted_at = UTC_TIMESTAMP(3), revoked_at = NULL
-         WHERE id = ?`,
-        [accessId]
-      );
-    } else {
-      await pool.execute(
-        `UPDATE access_permissions
-         SET status = 'rejected'
-         WHERE id = ?`,
-        [accessId]
+    // Koşullu güncelleme: sahip aynı anda daveti iptal ettiyse kabul onu ezmemeli
+    const [result] =
+      action === 'accept'
+        ? await pool.execute(
+            `UPDATE access_permissions
+             SET status = 'accepted', accepted_at = UTC_TIMESTAMP(3), revoked_at = NULL
+             WHERE id = ? AND status = 'pending'`,
+            [accessId]
+          )
+        : await pool.execute(
+            `UPDATE access_permissions SET status = 'rejected' WHERE id = ? AND status = 'pending'`,
+            [accessId]
+          );
+    if (result.affectedRows === 0) {
+      throw new AppError(
+        'Bu erişim isteği artık beklemede değil.',
+        HTTP_STATUS.CONFLICT,
+        ERROR_CODES.CONFLICT
       );
     }
 

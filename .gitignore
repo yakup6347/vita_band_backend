@@ -12,6 +12,9 @@ node_modules/
 dist/
 build/
 
+# Yüklenen dosyalar (profil fotoğrafları)
+uploads/
+
 # Logs
 logs/
 *.log

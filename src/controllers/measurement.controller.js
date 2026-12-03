@@ -1,20 +1,23 @@
 import { MeasurementService } from '../services/measurement.service.js';
 import { sendSuccess } from '../utils/apiResponse.js';
-import { HTTP_STATUS } from '../constants/index.js';
+
+// /me/... → token'daki kullanıcı; /users/:id/... → izin kontrolünden geçmiş hedef kullanıcı
+export const targetUserId = (req) => req.params.id ?? req.user.id;
 
 export class MeasurementController {
   static async record(req, res, next) {
     try {
-      const { created, measurement } = await MeasurementService.recordMeasurement(
-        req.device,
-        req.body || {}
-      );
-      return sendSuccess(
-        res,
-        measurement,
-        'Sensör verisi kaydedildi.',
-        created ? HTTP_STATUS.CREATED : HTTP_STATUS.OK
-      );
+      const data = await MeasurementService.recordBatch(req.device, req.body || {});
+      return sendSuccess(res, data, 'Sensör verileri işlendi.');
+    } catch (error) {
+      return next(error);
+    }
+  }
+
+  static async recordBatch(req, res, next) {
+    try {
+      const data = await MeasurementService.recordProfileBatch(req.user.id, req.body);
+      return sendSuccess(res, data, 'Toplu ölçüm verileri işlendi.');
     } catch (error) {
       return next(error);
     }
@@ -22,8 +25,8 @@ export class MeasurementController {
 
   static async getLatest(req, res, next) {
     try {
-      const data = await MeasurementService.getLatestMeasurement(req.params.id);
-      return sendSuccess(res, data, 'Son ölçüm getirildi.', HTTP_STATUS.OK);
+      const data = await MeasurementService.getLatestMeasurement(targetUserId(req));
+      return sendSuccess(res, data, 'Son ölçüm getirildi.');
     } catch (error) {
       return next(error);
     }
@@ -31,8 +34,8 @@ export class MeasurementController {
 
   static async getHistory(req, res, next) {
     try {
-      const data = await MeasurementService.getMeasurementHistory(req.params.id, req.query || {});
-      return sendSuccess(res, data, 'Ölçüm geçmişi getirildi.', HTTP_STATUS.OK);
+      const data = await MeasurementService.getMeasurementHistory(targetUserId(req), req.query || {});
+      return sendSuccess(res, data, 'Ölçüm geçmişi getirildi.');
     } catch (error) {
       return next(error);
     }
@@ -40,8 +43,8 @@ export class MeasurementController {
 
   static async getSummary(req, res, next) {
     try {
-      const data = await MeasurementService.getHealthSummary(req.params.id);
-      return sendSuccess(res, data, 'Sağlık özeti getirildi.', HTTP_STATUS.OK);
+      const data = await MeasurementService.getHealthSummary(targetUserId(req));
+      return sendSuccess(res, data, 'Sağlık özeti getirildi.');
     } catch (error) {
       return next(error);
     }

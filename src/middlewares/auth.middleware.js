@@ -1,10 +1,9 @@
 import pool from '../config/db.js';
 import { verifyToken } from '../utils/jwt.js';
-import { comparePassword } from '../utils/password.js';
-import { sendError, toStringId } from '../utils/apiResponse.js';
+import { isIdString, sendError, toStringId } from '../utils/apiResponse.js';
 import { ERROR_CODES, HTTP_STATUS } from '../constants/index.js';
 
-// Bearer JWT ile kullanıcı doğrulama
+// Bearer JWT ile kullanıcı doğrulama. Kullanıcı kimliği yalnızca token'dan alınır.
 export const authenticateUser = async (req, res, next) => {
   const authHeader = req.headers.authorization;
 
@@ -27,32 +26,9 @@ export const authenticateUser = async (req, res, next) => {
     );
   }
 
+  let decoded;
   try {
-    const decoded = verifyToken(token);
-    const userId = decoded.userId || decoded.sub;
-
-    const [users] = await pool.execute(
-      'SELECT id, full_name, email, is_active FROM users WHERE id = ? LIMIT 1',
-      [userId]
-    );
-
-    if (users.length === 0 || Number(users[0].is_active) !== 1) {
-      return sendError(
-        res,
-        'Kullanıcı hesabı bulunamadı veya aktif değil.',
-        HTTP_STATUS.UNAUTHORIZED,
-        ERROR_CODES.UNAUTHORIZED
-      );
-    }
-
-    const user = users[0];
-    req.user = {
-      id: toStringId(user.id),
-      userId: toStringId(user.id),
-      email: user.email,
-      full_name: user.full_name,
-    };
-    return next();
+    decoded = verifyToken(token);
   } catch {
     return sendError(
       res,
@@ -61,133 +37,126 @@ export const authenticateUser = async (req, res, next) => {
       ERROR_CODES.UNAUTHORIZED
     );
   }
-};
 
-// X-Device-Code + X-Device-Key ile cihaz doğrulama
-export const authenticateDevice = async (req, res, next) => {
   try {
-    const deviceCode = String(
-      req.headers['x-device-code'] || req.body?.device_code || ''
-    ).trim();
-    const deviceKey = String(req.headers['x-device-key'] || '').trim();
-
-    if (!deviceCode || !deviceKey) {
-      return sendError(
-        res,
-        'Cihaz kimlik doğrulama başlıkları (X-Device-Code, X-Device-Key) zorunludur.',
-        HTTP_STATUS.UNAUTHORIZED,
-        ERROR_CODES.UNAUTHORIZED
-      );
+    const userId = decoded.userId || decoded.sub;
+    if (!isIdString(userId)) {
+      return sendError(res, 'Geçersiz token.', HTTP_STATUS.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED);
     }
-
-    const [devices] = await pool.execute(
-      `SELECT d.id, d.user_id, d.device_code, d.name, d.device_key_hash, d.battery_level,
-              d.firmware_version, d.last_seen_at, d.is_active, d.created_at, d.updated_at,
-              u.is_active AS owner_is_active
-       FROM devices d
-       JOIN users u ON d.user_id = u.id
-       WHERE d.device_code = ?
-       LIMIT 1`,
-      [deviceCode]
+    const [users] = await pool.execute(
+      'SELECT id, full_name, email, role, is_active, email_verified_at, token_version FROM users WHERE id = ? LIMIT 1',
+      [userId]
     );
 
-    if (devices.length === 0) {
+    // token_version: şifre sıfırlama veya tüm oturumları kapatma sonrası eski erişim token'ları geçersizdir
+    if (
+      users.length === 0 ||
+      Number(users[0].is_active) !== 1 ||
+      Number(decoded.tv ?? 0) !== Number(users[0].token_version)
+    ) {
       return sendError(
         res,
-        'Cihaz kodu sistemde bulunamadı.',
+        'Kullanıcı hesabı bulunamadı veya aktif değil.',
         HTTP_STATUS.UNAUTHORIZED,
         ERROR_CODES.UNAUTHORIZED
       );
     }
 
-    const device = devices[0];
-    if (!device.device_key_hash) {
-      return sendError(
-        res,
-        'Cihaz için güvenlik anahtarı tanımlı değil.',
-        HTTP_STATUS.UNAUTHORIZED,
-        ERROR_CODES.UNAUTHORIZED
+    // Oturum (refresh token ailesi) kapatıldıysa (çıkış, çalıntı tespiti) erişim token'ı da geçersizdir
+    if (decoded.fid !== undefined) {
+      const [active] = await pool.execute(
+        'SELECT 1 FROM refresh_tokens WHERE family_id = ? AND user_id = ? AND revoked_at IS NULL LIMIT 1',
+        [String(decoded.fid), userId]
       );
+      if (active.length === 0) {
+        return sendError(res, 'Oturum sonlandırılmış; lütfen yeniden giriş yapın.', HTTP_STATUS.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED);
+      }
     }
 
-    const validKey = await comparePassword(deviceKey, device.device_key_hash);
-    if (!validKey) {
-      return sendError(
-        res,
-        'Cihaz kimlik doğrulaması başarısız.',
-        HTTP_STATUS.UNAUTHORIZED,
-        ERROR_CODES.UNAUTHORIZED
-      );
-    }
-
-    if (Number(device.owner_is_active) !== 1) {
-      return sendError(
-        res,
-        'Cihaz sahibinin hesabı aktif değil.',
-        HTTP_STATUS.FORBIDDEN,
-        ERROR_CODES.FORBIDDEN
-      );
-    }
-
-    req.device = {
-      id: toStringId(device.id),
-      user_id: toStringId(device.user_id),
-      device_code: device.device_code,
-      name: device.name,
+    const user = users[0];
+    req.user = {
+      id: toStringId(user.id),
+      email: user.email,
+      full_name: user.full_name,
+      role: user.role,
+      email_verified: user.email_verified_at !== null,
     };
-
     return next();
   } catch (err) {
     return next(err);
   }
 };
 
-// Sadece hedef kullanıcı (:id) kendi kaydına erişebilir
-export const authorizeOwnerOnly = (paramName = 'id') => {
+// Rol kısıtı: ör. requireRole('monitored') — takip eden (follower) hesaplar veri sahibi işlemlerini yapamaz.
+export const requireRole = (...roles) => {
   return (req, res, next) => {
-    const rawTarget = req.params[paramName];
-    if (!/^\d+$/.test(String(rawTarget || ''))) {
+    if (!roles.includes(req.user?.role)) {
       return sendError(
         res,
-        'Geçersiz kullanıcı kimliği.',
-        HTTP_STATUS.BAD_REQUEST,
-        ERROR_CODES.BAD_REQUEST
-      );
-    }
-
-    if (String(rawTarget) !== req.user.id) {
-      return sendError(
-        res,
-        'Bu işlem için erişim izniniz bulunmuyor.',
+        roles.includes('monitored')
+          ? 'Bu işlem yalnızca takip edilen (monitored) hesaplar içindir.'
+          : 'Bu işlem için hesap rolünüz yetkili değil.',
         HTTP_STATUS.FORBIDDEN,
         ERROR_CODES.FORBIDDEN
       );
     }
-
     return next();
   };
 };
 
-// Hedef kullanıcının kendisi VEYA kabul edilmiş & iptal edilmemiş erişim izni olan aktif yakını erişebilir
+// /me/devices/:deviceId/... — cihaz token'daki kullanıcıya ait ve aktif olmalı; değilse 404.
+export const loadOwnedDevice = (paramName = 'deviceId') => {
+  return async (req, res, next) => {
+    try {
+      const deviceId = req.params[paramName];
+      if (!isIdString(deviceId)) {
+        return sendError(res, 'Geçersiz cihaz kimliği.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
+      }
+
+      const [rows] = await pool.execute(
+        'SELECT id, user_id, device_code, name FROM devices WHERE id = ? AND user_id = ? AND is_active = TRUE AND retired_at IS NULL LIMIT 1',
+        [deviceId, req.user.id]
+      );
+
+      if (rows.length === 0) {
+        return sendError(res, 'Cihaz bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
+      }
+
+      req.device = {
+        id: toStringId(rows[0].id),
+        user_id: toStringId(rows[0].user_id),
+        device_code: rows[0].device_code,
+        name: rows[0].name,
+      };
+      return next();
+    } catch (err) {
+      return next(err);
+    }
+  };
+};
+
+// /users/:id/... — hedef kullanıcının kendisi VEYA kabul edilmiş, iptal edilmemiş izni olan yakını (salt okuma).
 export const authorizeOwnerOrViewer = (paramName = 'id') => {
   return async (req, res, next) => {
     try {
-      const rawTarget = req.params[paramName];
-      if (!/^\d+$/.test(String(rawTarget || ''))) {
-        return sendError(
-          res,
-          'Geçersiz kullanıcı kimliği.',
-          HTTP_STATUS.BAD_REQUEST,
-          ERROR_CODES.BAD_REQUEST
-        );
+      const targetUserId = String(req.params[paramName] ?? '');
+      if (!isIdString(targetUserId)) {
+        return sendError(res, 'Geçersiz kullanıcı kimliği.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
       }
 
-      const targetUserId = String(rawTarget);
       if (targetUserId === req.user.id) {
+        // Kendi verisine erişim yalnızca veri sahibi rolüyle (rol kuralı /me ile aynı)
+        if (req.user.role !== 'monitored') {
+          return sendError(
+            res,
+            'Bu işlem yalnızca takip edilen (monitored) hesaplar içindir.',
+            HTTP_STATUS.FORBIDDEN,
+            ERROR_CODES.FORBIDDEN
+          );
+        }
         return next();
       }
 
-      // Hedef kullanıcı aktif mi ve erişim izni var mı?
       const [rows] = await pool.execute(
         `SELECT p.id
          FROM access_permissions p

@@ -26,9 +26,12 @@ export class PushTokenService {
       typeof body.installation_id === 'string' ? body.installation_id.trim() : '';
     const token = typeof body.token === 'string' ? body.token.trim() : '';
 
-    if (!provider || provider.length > 32) {
+    // provider ve installation_id sütunları ascii_bin: yalnızca boşluksuz yazdırılabilir ASCII
+    const PRINTABLE_ASCII = /^[\x21-\x7E]+$/;
+
+    if (!provider || provider.length > 32 || !PRINTABLE_ASCII.test(provider)) {
       throw new AppError(
-        'Geçerli bir provider (1-32 karakter) zorunludur.',
+        'Geçerli bir provider (1-32 karakter, yalnızca ASCII) zorunludur.',
         HTTP_STATUS.UNPROCESSABLE_ENTITY,
         ERROR_CODES.VALIDATION_ERROR
       );
@@ -42,9 +45,9 @@ export class PushTokenService {
       );
     }
 
-    if (!installationId || installationId.length > 64) {
+    if (!installationId || installationId.length > 64 || !PRINTABLE_ASCII.test(installationId)) {
       throw new AppError(
-        'Geçerli bir installation_id (1-64 karakter) zorunludur.',
+        'Geçerli bir installation_id (1-64 karakter, yalnızca ASCII) zorunludur.',
         HTTP_STATUS.UNPROCESSABLE_ENTITY,
         ERROR_CODES.VALIDATION_ERROR
       );

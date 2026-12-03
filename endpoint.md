@@ -1,16 +1,87 @@
 # ÜLGEN API SÖZLEŞMESİ
-**Versiyon:** 1.1  
-**Backend:** Node.js – Saf JavaScript  
-**Mobil uygulama:** Flutter  
-**Veritabanı:** MySQL
+**Versiyon:** 1.7
+**Backend:** Node.js – Express, saf JavaScript (ES Modules), mysql2
+**Mobil uygulama:** Flutter
+**Bileklik:** ESP32-WROOM-32 (MPU6050, MAX30102, analog GSR) – yalnızca BLE
+**Veritabanı:** MySQL 8
+
+**Veri yolu:**
+
+```text
+ESP32 ──BLE──▶ Flutter uygulaması ──HTTPS + JWT──▶ Node.js API ──▶ MySQL
+```
+
+ESP32'de Wi-Fi yoktur; backend'e hiçbir istek doğrudan cihazdan gelmez. Tüm istekleri oturum açmış kullanıcının telefonu gönderir.
+
+### v1.6 → v1.7 değişiklik özeti
+
+| Konu | v1.6 | v1.7 |
+|---|---|---|
+| Ölçüm veri modeli (`007`) | Yalnızca temel BLE telemetrisi | `profile_id` yanıtlarda döner; yeni nullable `fall_detected` ve `impact_g` sütunları eklendi; mevcut `gsr_raw`, `gsr_valid`, `stress_index`, `stress_valid`, `movement`, `wear_detected` alanları hem yazmada (opsiyonel) hem okumada korunur |
+| Bilinmeyen kalite/durum | `movement` varsayılan `'unknown'` | Gönderilmeyen opsiyonel alanlar (`movement`, `wear_detected`, `fall_detected`, `impact_g`, `gsr_raw`, `stress_index`) uydurulmaz, `null` saklanır ve `null` döner |
+
+### v1.5 → v1.6 değişiklik özeti
+
+| Konu | v1.5 | v1.6 |
+|---|---|---|
+| Profil + bileklik toplu ölçüm | Yalnızca `/me/devices/:deviceId/measurements` (1–60 öğe, tümü ya da hiçbiri) | + `POST /measurements/batch` (4.4): `profile_id` + `device_id`, 1–100 öğe, öğe bazında kısmi başarı (`saved` / `duplicate` / `failed`), sadeleştirilmiş alan adları |
+| Geriye dönük uyumluluk | — | `POST /me/devices/:deviceId/measurements` korunur; iki uç aynı çekirdek kayıt/tekrar/olay mantığını paylaşır |
+
+### v1.4 → v1.5 değişiklik özeti
+
+| Konu | v1.4 | v1.5 |
+|---|---|---|
+| Bileklik–profil | Bağ yok | `POST /profiles/{profile_id}/devices`, `DELETE /profiles/{profile_id}/devices/{device_id}` (15). Bir bileklik tek profilde, bir profilde tek bileklik |
+| Aktarım | Yok | `PUT /devices/{device_id}/transfer`: aynı hesapta başka profile taşıma veya kod ile başka hesaba devir |
+| Cihaz nesnesi | — | `profile_id`, `paired_at` eklendi |
+| Ölçüm | — | Kayıt anında bilekliğin profili saklanır; aktarımda eski ölçümler eski profilde kalır |
+
+### v1.3 → v1.4 değişiklik özeti
+
+| Konu | v1.3 | v1.4 |
+|---|---|---|
+| Profil | Yok | `/profiles` uçları (14): oluşturma, listeleme, detay, güncelleme, silme. Hesap başına en fazla 5 aktif profil |
+| Profil fotoğrafı | Yok | `PUT/GET/DELETE /profiles/{profile_id}/photo`. JPEG/PNG/WebP, en fazla 2 MB; yalnızca kimlik doğrulamayla okunur |
+| Silme | — | Profil silme yumuşaktır; kayıt ve ileride bağlanacak ölçüm/olay geçmişi korunur |
+
+### v1.2 → v1.3 değişiklik özeti
+
+| Konu | v1.2 | v1.3 |
+|---|---|---|
+| Hesap rolü | Yok | `role`: `monitored` (takip edilen, veri sahibi) / `follower` (takip eden). `/me` ve giriş yanıtında döner |
+| Oturum | Yalnızca 1 saatlik erişim token'ı | + 30 günlük refresh token (her yenilemede döner), `POST /auth/refresh`, `POST /auth/logout` |
+| E-posta | Doğrulama yok | `POST /auth/verify-email`, `POST /auth/verify-email/resend` (şimdilik zorunlu değil) |
+| Şifre | Sıfırlama yok | `POST /auth/forgot-password`, `POST /auth/reset-password` |
+| Veri sahibi uçları | Tüm hesaplar | Yalnızca `role = monitored` (3.13) |
+| `GET /users/me` | Kaldırılmıştı | Geriye dönük uyumluluk için `GET /me` ile aynı |
+
+### v1.1 → v1.2 değişiklik özeti
+
+| Konu | v1.1 | v1.2 |
+|---|---|---|
+| Cihaz kimlik doğrulama | `X-Device-Code` + `X-Device-Key` | Kaldırıldı. Kullanıcı JWT'si + cihaz sahipliği kontrolü |
+| Sahip işlemleri | `/users/:id/...`, `/users/me/...` | `/me/...` |
+| Yakın (viewer) erişimi | `/users/:id/...` | `/users/:id/...` (yalnızca okuma) |
+| Ölçüm payload'ı | `gsr_raw`, `stress_index`, `movement` (serbest metin) | `gsr_change_pct`, `gsr_baseline_valid`, `fall_candidate`, `severity_level`, `activity_code`, `config_version` |
+| Geçersiz değer | Belirsiz (`-1` kabul ediliyordu) | `null` + geçerlilik bayrağı; `-1` reddedilir |
+| Eşikler | Tek seviye, `fall_impact_threshold_g` | Uyarı/kritik seviyeleri, aktiviteye özel düşme eşikleri, **m/s²** |
+| Olay oluşturma | Yalnızca sunucu (eşikten) | `POST /me/devices/:deviceId/events` (`fall`, `manual_sos`) + sunucu (yaşamsal değerler) |
+| Olay türleri | `high_stress` dahil | `manual_sos` eklendi, `high_stress` kaldırıldı |
+| Toplu ölçüm | Yok | 1–60 ölçüm tek istekte (çevrimdışı tampon) |
+
+---
 
 ## 1. Genel API standartları
 
 **Base URL**
 
-```text
-http://localhost:3000/api/v1
-```
+| Ortam | Adres |
+|---|---|
+| Yerel geliştirme | `http://localhost:3000/api/v1` |
+| Test | `https://api-test.ulgen.example/api/v1` (yer tutucu, kesinleştirilecek) |
+| Canlı | `https://api.ulgen.example/api/v1` (yer tutucu, kesinleştirilecek) |
+
+Test ve canlı ortamda yalnızca HTTPS kullanılır. HTTP yalnızca yerel geliştirme içindir.
 
 **Başarılı cevap formatı**
 
@@ -36,36 +107,134 @@ http://localhost:3000/api/v1
 ```
 
 **Genel kurallar**
-- JSON alanları `snake_case` formatında olacaktır.
-- ID değerleri string olarak gönderilecektir.
-- Tarihler UTC ve ISO 8601 formatında olacaktır.
-- Sayısal ölçümler JSON number olacaktır.
-- Boş listeler `[]`, boş değerler `null` olacaktır.
-- `created_at` ve `updated_at` alanları backend tarafından yönetilecektir.
-- Şifre hash'leri ve cihaz anahtarı hash'leri API cevaplarında bulunmayacaktır.
+- JSON alanları `snake_case` formatındadır.
+- ID değerleri string olarak gönderilir.
+- Tarihler UTC ve ISO 8601 formatındadır (`2026-12-02T12:30:15.250Z`).
+- Sayısal ölçümler JSON number'dır.
+- Boş listeler `[]`, boş değerler `null` olur. **Geçersiz sensör değeri için `-1` veya `0` kullanılmaz; `null` gönderilir.**
+- `created_at`, `updated_at` ve bölüm 13'teki sunucu zamanları backend tarafından yönetilir.
+- Şifre hash'leri ve push token değerleri API cevaplarında bulunmaz.
+- Eşiklerdeki ivme birimi her yerde **m/s²**'dir (API, veritabanı, ESP32 ayar protokolü).
 
 **Kimlik doğrulama**
 
-Kullanıcı işlemleri:
+Tüm uçlar (`/auth/*` hariç):
 
 ```http
 Authorization: Bearer ACCESS_TOKEN
 Content-Type: application/json
 ```
 
-Cihaz işlemleri:
+Erişim token'ı 1 saat geçerlidir. Süresi dolunca (401) uygulama `POST /auth/refresh` ile yeni token alır (3.8).
 
-```http
-X-Device-Code: ULGEN-ESP32-001
-X-Device-Key: DEVICE_SECRET
-Content-Type: application/json
-```
+**Yetki modeli**
+
+| Yol | Kim erişir | İzin |
+|---|---|---|
+| `/me`, `/me/access`, `/me/push-tokens`, `/me/notifications` | Token'daki kullanıcı (her rol) | Kendi hesabı |
+| Diğer `/me/...` | Token'daki kullanıcı, `role = monitored` | Kendi verisi üzerinde okuma/yazma. `follower` için 403 (3.13) |
+| `/profiles/...` | Token'daki kullanıcı, `role = monitored` | Yalnızca kendi, silinmemiş profilleri. Başkasının veya silinmiş profil için 404. `follower` için 403 |
+| `/devices/{device_id}/transfer` | Token'daki kullanıcı, `role = monitored` | Taşıma ve devir başlatma/iptal: bilekliğin sahibi. Devri kabul: yalnızca devirde belirtilen e-postaya sahip hesap + geçerli kod (15.4) |
+| `/measurements/batch` | Token'daki kullanıcı, `role = monitored` | `profile_id` ve `device_id` kullanıcıya ait, aktif olmalı ve bileklik o an bu profile atanmış olmalı (aksi hâlde 404 / 409). `follower` için 403 |
+| `/me/devices/:deviceId/...` | Token'daki kullanıcı | Cihaz `user_id`'si token'daki kullanıcıya ait ve cihaz aktif olmalı; aksi hâlde 404 |
+| `/users/:id/...` | Token'daki kullanıcı | `:id` kendisi **veya** `access_permissions` içinde `status = accepted` ve `revoked_at IS NULL` olan bir izin var. Yalnızca GET. Aksi hâlde 403 |
+
+Kullanıcı kimliği hiçbir yazma işleminde URL'den veya gövdeden alınmaz; token'dan belirlenir.
 
 ---
 
-## 2. Kullanıcı işlemleri
+## 2. BLE → API eşlemesi
 
-### 2.1. Kullanıcı kaydı
+Bu bölüm ESP32 firmware'i (`esp32_project/src/main.cpp`) ile Flutter ve backend arasındaki ortak sözleşmedir.
+
+### 2.1. BLE servisi
+
+| Karakteristik | UUID | Yön | İçerik |
+|---|---|---|---|
+| Veri | `6e400003-b5a3-f393-e0a9-e50e24dcca9e` | Cihaz → telefon (notify) | Telemetri CSV'si veya `SOS` |
+| Ayar | `6e400002-b5a3-f393-e0a9-e50e24dcca9e` | Telefon → cihaz (write) | Ayar komutları (2.4) |
+| Durum | `6e400004-b5a3-f393-e0a9-e50e24dcca9e` | Cihaz → telefon (notify) | `CFG_READY`, `CFG_OK`, `CFG_ERR,<sebep>`, `GSR_CAL_STARTED` |
+
+### 2.2. Telemetri paketi → ölçüm JSON'u
+
+Cihaz bağlıyken saniyede bir şu paketi gönderir:
+
+```text
+hr,spo2,gsrDelta,fall,level      örnek: 78,98,12,0,0
+```
+
+| BLE alanı | Değer | API alanı | Dönüşüm |
+|---|---|---|---|
+| `hr` | Tamsayı BPM, geçersizse `-1` | `heart_rate_bpm`, `heart_rate_valid` | `-1` → `null` + `false` |
+| `spo2` | Tamsayı %, geçersizse `-1` | `spo2_percent`, `spo2_valid` | `-1` → `null` + `false` |
+| `gsrDelta` | Kişisel baz seviyesine göre **mutlak** değişim %, 0–999; baz hazır değilse `-1` | `gsr_change_pct`, `gsr_baseline_valid` | `-1` → `null` + `false` |
+| `fall` | `0` / `1` (düşme adayı) | `fall_candidate` | `1` → `true` |
+| `level` | `0` / `1` / `2` | `severity_level` | Doğrudan |
+| — | Telefonun seçip cihaza yazdığı aktivite | `activity_code` | 2.3 tablosu |
+| — | Telefonun cihaza en son başarıyla (`CFG_OK`) yazdığı ayar sürümü | `config_version` | Bölüm 6 |
+| — | Telefonun paketi aldığı an | `measured_at` | Bölüm 13 |
+| — | Telefonun ürettiği UUID | `sample_id` | Bölüm 4 |
+
+**Önemli notlar**
+- `severity_level`:
+  - `0` = normal aralık **veya ölçüm yetersiz**. İkisini ayırmak için `heart_rate_valid` ve `spo2_valid`'e bakılır.
+  - `1` = uyarı adayı (nabız/SpO₂ uyarı aralığında ya da GSR değişimi uyarı eşiğinin üzerinde).
+  - `2` = kritik aday (nabız veya SpO₂ kritik aralıkta **en az 5 sn** kaldı).
+- `gsr_change_pct` bir stres skoru değildir ve değişimin yönünü (artış/azalış) taşımaz.
+- `fall=1` cihazda **8 saniye** boyunca 1 kalır, yani ardışık ~8 paket `true` taşır. Olay yalnızca **yükselen kenarda** (`false → true`) bir kez oluşturulur (bölüm 7.1).
+- BLE paketinde zaman damgası, ham GSR, pil seviyesi, takılı olma (temas) bilgisi ve RMSSD yoktur. Bu alanlar API'de gönderilmez veya `null` kalır.
+
+### 2.3. Aktivite kodları (ACT)
+
+ACT, cihazın kendisinin yaptığı bir hareket tespiti değildir. Kullanıcının uygulamada seçtiği ve cihaza yazılan aktivite/test modudur. Cihaz o modun düşme eşiklerini kullanır.
+
+| ACT | `activity_code` | Açıklama | Not |
+|---|---|---|---|
+| 0 | `rest` | Dinlenme | Varsayılan |
+| 1 | `slow_walk` | Yavaş yürüme | |
+| 2 | `fast_walk` | Hızlı yürüme | |
+| 3 | `sit_stand` | Otur-kalk | |
+| 4 | `carry_swing` | Elde taşıma / sallama | |
+| 5 | `stairs` | Merdiven | |
+| 6 | `soft_surface_drop` | Yumuşak zemine bırakma | Test senaryosu |
+| 7 | `sudden_direction_change` | Ani yön değişimi | |
+| 8 | `safe_fall_test` | Güvenli düşme denemesi | **Test modu:** olaylar `is_test = true` olur, acil kişilere bildirim gitmez |
+
+API her zaman metin kodu (`slow_walk`) kullanır. Sayısal ACT yalnızca BLE'de kullanılır. Listede olmayan değer 422 döner.
+
+### 2.4. Ayar protokolü ↔ eşik API alanları
+
+Telefon, cihaza yazacağı ayarı `GET /me/device-config/:activity_code` (6.5) ile alır ve komutları sırayla yazar:
+
+```text
+BEGIN
+ACT,<0-8>
+HR,<hr_critical_low_bpm>,<hr_warning_low_bpm>,<hr_warning_high_bpm>,<hr_critical_high_bpm>
+O2,<spo2_critical_low_percent>,<spo2_warning_low_percent>
+GS,<gsr_warning_delta_pct>,<gsr_high_delta_pct>
+F1,<freefall_threshold_mps2>,<impact_threshold_mps2>
+F2,<still_std_threshold_mps2>,<still_duration_ms>
+COMMIT
+```
+
+- Altı satırın hepsi gönderilmeden `COMMIT` yapılırsa cihaz `CFG_ERR,MISSING` döner.
+- Aralık dışı değerlerde cihaz `CFG_ERR,RANGE` döner ve eski ayarı korur. Backend aynı aralıkları uygular (bölüm 6).
+- Cihaz `CFG_OK` döndükten sonra telefon `config_version`'ı uygulanmış kabul eder ve heartbeat ile bildirir (3.4).
+- `GCAL` komutu GSR baz seviyesini yeniden ölçtürür (30 sn). Bu sürede `gsr_baseline_valid = false` olur.
+
+### 2.5. SOS
+
+Bileklikteki SOS düğmesine basılınca veri karakteristiğinden düz metin `SOS` gelir. Telefon bunu `event_type = manual_sos` olarak hemen gönderir (7.1).
+
+> **Güvenlik notu (firmware işi):** Ayar karakteristiği şu an BLE eşleşmesi/şifreleme olmadan yazılabiliyor. Menzildeki başka bir cihaz eşikleri değiştirebilir. Firmware'de BLE bonding (Just Works yerine passkey) etkinleştirilmelidir.
+
+---
+
+## 3. Hesap, oturum ve cihaz işlemleri
+
+Alt bölümler: kayıt ve giriş (3.1–3.3), cihazlar (3.4–3.7), oturum ve hesap güvenliği (3.8–3.13).
+
+### 3.1. Kullanıcı kaydı
 
 **POST** `/auth/register`
 
@@ -75,9 +244,17 @@ Request:
 {
   "full_name": "Meryem Kılınç",
   "email": "meryem@example.com",
-  "password": "StrongPassword123"
+  "password": "StrongPassword123",
+  "role": "monitored"
 }
 ```
+
+| Alan | Kural |
+|---|---|
+| `full_name` | 1–150 karakter |
+| `email` | Geçerli e-posta, en fazla 254 karakter; küçük harfe çevrilir; benzersiz (aksi hâlde 409) |
+| `password` | 6–72 karakter |
+| `role` | Opsiyonel, varsayılan `monitored`. `monitored` veya `follower`; başka değer 422. Kayıttan sonra değiştirilemez |
 
 Response – HTTP 201:
 
@@ -90,15 +267,21 @@ Response – HTTP 201:
       "id": "1",
       "full_name": "Meryem Kılınç",
       "email": "meryem@example.com",
+      "role": "monitored",
       "is_active": true,
-      "created_at": "2026-11-08T12:00:00.000Z",
-      "updated_at": "2026-11-08T12:00:00.000Z"
+      "email_verified": false,
+      "email_verified_at": null,
+      "created_at": "2026-12-02T12:00:00.000Z",
+      "updated_at": "2026-12-02T12:00:00.000Z"
     }
   }
 }
 ```
 
-### 2.2. Kullanıcı girişi
+- `role = monitored` ise varsayılan fizyolojik eşikler (6.1) ve her aktivite için varsayılan düşme eşikleri (6.3) oluşturulur (`is_enabled = false`). `follower` hesaplarda eşik oluşturulmaz.
+- Kayıttan sonra doğrulama kodu e-postayla gönderilir (3.10). Kayıt yanıtı oturum açmaz; ardından `POST /auth/login` çağrılır.
+
+### 3.2. Kullanıcı girişi
 
 **POST** `/auth/login`
 
@@ -121,21 +304,31 @@ Response:
     "access_token": "JWT_ACCESS_TOKEN",
     "token_type": "Bearer",
     "expires_in": 3600,
+    "refresh_token": "OPAQUE_REFRESH_TOKEN",
+    "refresh_expires_in": 2592000,
     "user": {
       "id": "1",
       "full_name": "Meryem Kılınç",
       "email": "meryem@example.com",
+      "role": "monitored",
       "is_active": true,
-      "created_at": "2026-11-08T12:00:00.000Z",
-      "updated_at": "2026-11-08T12:00:00.000Z"
+      "email_verified": false,
+      "email_verified_at": null,
+      "created_at": "2026-12-02T12:00:00.000Z",
+      "updated_at": "2026-12-02T12:00:00.000Z"
     }
   }
 }
 ```
 
-### 2.3. Kullanıcı bilgilerini getirme
+- `refresh_token` uygulamada güvenli depoda (Android Keystore / iOS Keychain) saklanır; ham değeri sunucuda tutulmaz.
+- Her giriş yeni bir oturum açar; diğer cihazlardaki oturumlar etkilenmez.
+- Hata durumları için 3.13.
 
-**GET** `/users/me`
+### 3.3. Kullanıcı bilgilerini getirme
+
+**GET** `/me`
+**GET** `/users/me` (geriye dönük uyumluluk; aynı yanıt)
 
 Response:
 
@@ -147,32 +340,35 @@ Response:
     "id": "1",
     "full_name": "Meryem Kılınç",
     "email": "meryem@example.com",
+    "role": "monitored",
     "is_active": true,
-    "created_at": "2026-11-08T12:00:00.000Z",
-    "updated_at": "2026-11-08T12:00:00.000Z"
+    "email_verified": false,
+    "email_verified_at": null,
+    "created_at": "2026-12-02T12:00:00.000Z",
+    "updated_at": "2026-12-02T12:00:00.000Z"
   }
 }
 ```
 
----
+### 3.4. Cihaz ekleme
 
-## 3. Cihaz işlemleri
-
-### 3.1. Cihaz ekleme
-
-**POST** `/devices`
+**POST** `/me/devices`
 
 Request:
 
 ```json
 {
-  "device_code": "ULGEN-ESP32-001",
+  "device_code": "GB-24A160B3C4D5",
   "name": "Ülgen Akıllı Bileklik",
   "firmware_version": "1.0.0"
 }
 ```
 
-Response:
+`device_code` bilekliği tekil olarak tanımlayan koddur (1–64 karakter, sistemde benzersiz).
+
+> **Açık konu (firmware):** Tüm bileklikler şu an aynı BLE adıyla (`GuardianBand`) yayın yapıyor. Telefonun gördüğü BLE kimliği Android'de MAC adresi, iOS'ta ise telefona özel bir UUID'dir. Bu yüzden ikisi de güvenilir bir `device_code` değildir. Firmware, ESP32 eFuse MAC'inden türetilen bir kimliği yayın adına (`GuardianBand-24A160B3C4D5`) veya okunabilir bir karakteristiğe eklemelidir. Telefon `device_code`'u buradan alır.
+
+Response – HTTP 201:
 
 ```json
 {
@@ -182,23 +378,32 @@ Response:
     "device": {
       "id": "1",
       "user_id": "1",
-      "device_code": "ULGEN-ESP32-001",
+      "device_code": "GB-24A160B3C4D5",
       "name": "Ülgen Akıllı Bileklik",
+      "profile_id": null,
+      "paired_at": null,
       "battery_level": null,
       "firmware_version": "1.0.0",
+      "active_activity_code": null,
+      "applied_config_version": null,
       "last_seen_at": null,
-      "is_active": false,
-      "created_at": "2026-11-08T12:00:00.000Z",
-      "updated_at": "2026-11-08T12:00:00.000Z"
-    },
-    "device_key": "ONE_TIME_DEVICE_SECRET"
+      "is_connected": false,
+      "is_active": true,
+      "created_at": "2026-12-02T12:00:00.000Z",
+      "updated_at": "2026-12-02T12:00:00.000Z"
+    }
   }
 }
 ```
 
-### 3.2. Kullanıcının cihazlarını listeleme
+- `is_active`: Cihaz kaydı kullanımda mı? Pasifleştirilince (3.6) `false` olur.
+- `is_connected`: Veritabanında saklanmaz. `last_seen_at` son **60 saniye** içindeyse `true` olarak hesaplanır.
+- `profile_id`, `paired_at`: Bilekliğin atandığı profil ve atama zamanı; atanmamışsa ikisi de `null` (15).
+- v1.2'de `device_key` üretilmez ve döndürülmez.
 
-**GET** `/users/me/devices`
+### 3.5. Kullanıcının cihazlarını listeleme
+
+**GET** `/me/devices`
 
 Response:
 
@@ -210,32 +415,67 @@ Response:
     "devices": [
       {
         "id": "1",
-        "device_code": "ULGEN-ESP32-001",
+        "user_id": "1",
+        "device_code": "GB-24A160B3C4D5",
         "name": "Ülgen Akıllı Bileklik",
-        "battery_level": 85,
+        "profile_id": "12",
+        "paired_at": "2026-12-03T10:10:00.000Z",
+        "battery_level": null,
         "firmware_version": "1.0.0",
-        "last_seen_at": "2026-11-08T12:30:00.000Z",
+        "active_activity_code": "slow_walk",
+        "applied_config_version": 3,
+        "last_seen_at": "2026-12-02T12:30:00.000Z",
+        "is_connected": true,
         "is_active": true,
-        "created_at": "2026-11-08T12:00:00.000Z",
-        "updated_at": "2026-11-08T12:30:00.000Z"
+        "created_at": "2026-12-02T12:00:00.000Z",
+        "updated_at": "2026-12-02T12:30:00.000Z"
       }
     ]
   }
 }
 ```
 
-### 3.3. Cihaz durumunu güncelleme
+Varsayılan olarak yalnızca `is_active = true` cihazlar döner. `?include_inactive=true` ile pasifler de listelenir.
 
-**POST** `/device/heartbeat`
+### 3.6. Cihazı pasifleştirme
+
+**DELETE** `/me/devices/:deviceId`
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Cihaz pasifleştirildi.",
+  "data": {
+    "id": "1",
+    "is_active": false,
+    "created_at": "2026-12-02T12:00:00.000Z",
+    "updated_at": "2026-12-02T13:00:00.000Z"
+  }
+}
+```
+
+Kayıt silinmez; geçmiş ölçüm ve olaylar korunur. Pasif cihaza ölçüm, olay ve heartbeat gönderilemez (404). Aynı `device_code` yeniden eklenirse kayıt aynı kullanıcı için tekrar aktifleşir. Başka kullanıcıya aitse 409 döner.
+
+### 3.7. Cihaz durumu (heartbeat)
+
+**POST** `/me/devices/:deviceId/heartbeat`
+
+Telefon, BLE bağlantısı kurulduğunda, ayar yazıldıktan sonra ve bağlantı sürdükçe en fazla dakikada bir gönderir.
 
 Request:
 
 ```json
 {
-  "battery_level": 85,
-  "firmware_version": "1.0.0"
+  "firmware_version": "1.0.0",
+  "battery_level": null,
+  "active_activity_code": "slow_walk",
+  "applied_config_version": 3
 }
 ```
+
+Tüm alanlar opsiyoneldir. Gönderilmeyen alan değişmez. Mevcut firmware pil ölçmediği için `battery_level` `null` gönderilir (0–100 tamsayı veya null). `applied_config_version`: 1–4294967295 tamsayı veya null; `active_activity_code`: 2.3 tablosu veya null.
 
 Response:
 
@@ -245,40 +485,62 @@ Response:
   "message": "Cihaz durumu güncellendi.",
   "data": {
     "device_id": "1",
-    "battery_level": 85,
+    "battery_level": null,
     "firmware_version": "1.0.0",
-    "is_active": true,
-    "last_seen_at": "2026-11-08T12:30:00.000Z",
-    "created_at": "2026-11-08T12:00:00.000Z",
-    "updated_at": "2026-11-08T12:30:00.000Z"
+    "active_activity_code": "slow_walk",
+    "applied_config_version": 3,
+    "config_up_to_date": true,
+    "last_seen_at": "2026-12-02T12:30:00.000Z",
+    "is_connected": true,
+    "created_at": "2026-12-02T12:00:00.000Z",
+    "updated_at": "2026-12-02T12:30:00.000Z"
   }
 }
 ```
 
----
+`config_up_to_date`, `applied_config_version` kullanıcının güncel `config_version`'ına eşitse `true` olur. `false` ise telefon 2.4'teki ayarı yeniden yazmalıdır.
 
-## 4. Sensör ölçümleri
+### 3.8. Oturumu yenileme
 
-### 4.1. Sensör verisi gönderme
+**POST** `/auth/refresh`
 
-**POST** `/device/measurements`
+Kimlik doğrulama başlığı gerekmez; refresh token gövdede gönderilir.
 
 Request:
 
 ```json
 {
-  "sample_id": "SAMPLE-000001",
-  "measured_at": "2026-11-08T12:30:15.250Z",
-  "heart_rate_bpm": 78.5,
-  "spo2_percent": 98.0,
-  "gsr_raw": 1250,
-  "stress_index": 32.5,
-  "movement": "walking",
-  "wear_detected": true,
-  "heart_rate_valid": true,
-  "spo2_valid": true,
-  "gsr_valid": true,
-  "stress_valid": true
+  "refresh_token": "OPAQUE_REFRESH_TOKEN"
+}
+```
+
+Response: 3.2'deki giriş yanıtıyla aynı yapı (yeni `access_token`, **yeni** `refresh_token`, `user`).
+
+**Rotasyon kuralları**
+- Her başarılı yenilemede eski refresh token iptal edilir ve yenisi verilir. Uygulama her seferinde yeni token'ı saklamalıdır.
+- İptal edilmiş (daha önce kullanılmış) bir refresh token tekrar gönderilirse token çalınmış kabul edilir: o oturumun tüm refresh token'ları **ve o oturuma ait erişim token'ları** hemen geçersiz olur, 401 döner. Kullanıcı yeniden giriş yapmalıdır.
+- Token verildikten sonra şifre sıfırlandıysa veya tüm oturumlar kapatıldıysa, o token artık kullanılamaz (401; oturum kapatılır).
+- Uygulama aynı anda birden fazla yenileme isteği göndermemelidir (istekler sıraya alınmalı); aksi hâlde ikinci istek bu kurala takılır.
+
+| Durum | HTTP |
+|---|---|
+| Başarılı | 200 |
+| `refresh_token` eksik | 422 |
+| Bilinmeyen, süresi dolmuş, iptal edilmiş, tekrar kullanılmış ya da şifre sıfırlama öncesine ait token | 401 |
+| Hesap pasif | 403 (oturum da kapatılır) |
+
+### 3.9. Oturumu sonlandırma (logout)
+
+**POST** `/auth/logout`
+
+Kimlik doğrulama başlığı gerekmez (erişim token'ı süresi dolmuş olabilir).
+
+Request:
+
+```json
+{
+  "refresh_token": "OPAQUE_REFRESH_TOKEN",
+  "all_sessions": false
 }
 ```
 
@@ -287,20 +549,284 @@ Response:
 ```json
 {
   "success": true,
-  "message": "Sensör verisi kaydedildi.",
+  "message": "Oturum sonlandırıldı.",
   "data": {
-    "measurement_id": "501",
-    "device_id": "1",
-    "sample_id": "SAMPLE-000001",
-    "measured_at": "2026-11-08T12:30:15.250Z",
-    "received_at": "2026-11-08T12:30:15.500Z"
+    "revoked_sessions": 1,
+    "all_sessions": false
   }
 }
 ```
 
-### 4.2. Son sensör verisini getirme
+- `all_sessions = false` (varsayılan): yalnızca bu oturum kapanır; bu oturumun erişim token'ı da **hemen** geçersiz olur. Diğer cihazlardaki oturumlar etkilenmez.
+- `all_sessions = true`: kullanıcının tüm cihazlardaki oturumları kapanır ve süresi dolmamış tüm erişim token'ları da hemen geçersiz olur. `revoked_sessions` kapatılan oturum sayısıdır.
+- `all_sessions = true` yalnızca **aktif** (iptal edilmemiş, süresi dolmamış) bir refresh token ile çalışır. Eski veya çalınmış bir token ile kullanıcının yeni oturumları kapatılamaz; bu durumda `revoked_sessions: 0` döner.
+- Bilinmeyen veya zaten kapatılmış token için de 200 döner (`revoked_sessions: 0`). Uygulama çıkışı her durumda yerel olarak tamamlar.
 
-**GET** `/users/:id/measurements/latest`
+### 3.10. E-posta doğrulama
+
+**POST** `/auth/verify-email`
+
+Request:
+
+```json
+{
+  "token": "EPOSTADAKI_KOD"
+}
+```
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "E-posta adresi doğrulandı.",
+  "data": {
+    "user": {
+      "id": "1",
+      "full_name": "Meryem Kılınç",
+      "email": "meryem@example.com",
+      "role": "monitored",
+      "is_active": true,
+      "email_verified": true,
+      "email_verified_at": "2026-12-02T12:05:00.000Z",
+      "created_at": "2026-12-02T12:00:00.000Z",
+      "updated_at": "2026-12-02T12:05:00.000Z"
+    }
+  }
+}
+```
+
+- Kod kayıt sırasında e-postayla gönderilir, 24 saat geçerlidir ve tek kullanımlıktır.
+- Geçersiz, kullanılmış veya süresi dolmuş kod: 400 `BAD_REQUEST`.
+
+**POST** `/auth/verify-email/resend`
+
+Request:
+
+```json
+{
+  "email": "meryem@example.com"
+}
+```
+
+Response (her durumda aynı):
+
+```json
+{
+  "success": true,
+  "message": "Bu e-posta adresi kayıtlıysa ve işlem uygunsa bir e-posta gönderildi.",
+  "data": {
+    "accepted": true
+  }
+}
+```
+
+- Yeni kod gönderilince önceki kodlar geçersiz olur.
+- Aynı hesaba 60 saniyede en fazla bir e-posta gönderilir.
+- Hesabın var olup olmadığı, doğrulanmış olup olmadığı cevaptan anlaşılmaz.
+
+### 3.11. Şifremi unuttum
+
+**POST** `/auth/forgot-password`
+
+Request:
+
+```json
+{
+  "email": "meryem@example.com"
+}
+```
+
+Response: 3.10'daki yeniden gönderme yanıtıyla aynı (her durumda 200, aynı mesaj).
+
+- Aktif bir hesap varsa 30 dakika geçerli, tek kullanımlık bir sıfırlama kodu e-postayla gönderilir. Önceki sıfırlama kodları geçersiz olur.
+- Aynı hesaba 60 saniyede en fazla bir e-posta gönderilir.
+- Bu istek şifreyi değiştirmez ve mevcut oturumları etkilemez.
+
+### 3.12. Şifre sıfırlama
+
+**POST** `/auth/reset-password`
+
+Request:
+
+```json
+{
+  "token": "EPOSTADAKI_KOD",
+  "new_password": "YeniSifre456"
+}
+```
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Şifre güncellendi; tüm oturumlar kapatıldı.",
+  "data": {
+    "password_reset": true,
+    "push_tokens_deactivated": 1,
+    "access_permissions_revoked": 0,
+    "contacts_deactivated": 0
+  }
+}
+```
+
+- Başarılı sıfırlamadan sonra:
+  - kullanıcının **tüm oturumları** kapanır ve süresi dolmamış erişim token'ları geçersiz olur; uygulama yeniden giriş ister,
+  - push token'lar pasifleşir; uygulama yeniden girişte token'ı tekrar kaydeder (10.1),
+  - kullanıcının başlattığı bekleyen bileklik devirleri iptal edilir (15.4),
+  - kalan sıfırlama kodları geçersiz olur,
+  - e-posta adresi doğrulanmış sayılır (kodu e-postadan aldığı için).
+- Hesap daha önce **hiç doğrulanmamışsa**, başka biri bu e-posta adresiyle önceden kayıt olup hesaba kendi izinlerini veya acil kişilerini bırakmış olabilir. Bu yüzden ek olarak:
+  - hesabın verdiği bekleyen ve kabul edilmiş erişim izinleri iptal edilir,
+  - acil kişiler pasifleştirilir.
+  Sayılar yanıtta döner; kullanıcı gerekirse bunları yeniden ekler.
+- `new_password` 6–72 karakter değilse 422; kod geçersiz, kullanılmış veya süresi dolmuşsa 400; hesap pasifse 403.
+
+### 3.13. Roller ve giriş kuralları
+
+**Roller** (`users.role`, kayıtta seçilir, API ile değiştirilemez)
+
+| Rol | Anlamı | Yapabildikleri |
+|---|---|---|
+| `monitored` | Takip edilen kişi (veri sahibi) | Tüm `/me/...` uçları: cihaz, ölçüm, eşik, olay, acil kişi, erişim daveti gönderme. Ayrıca izin verilen başka hesapları da okuyabilir |
+| `follower` | Takip eden kişi | `GET /me`, erişim davetlerini görme/kabul/ret/iptal (`/me/access` GET, PUT, DELETE), push token, bildirimler ve izin verilen hesapların verisini okuma (`/users/:id/...`). Diğer `/me/...` uçlarında **403** |
+
+**Hesap durumuna göre davranış**
+
+| Durum | `POST /auth/login` | `POST /auth/refresh` | Bearer token ile istekler |
+|---|---|---|---|
+| E-posta kayıtlı değil veya şifre yanlış | 401 (ikisi ayırt edilmez) | — | — |
+| Hesap pasif (`is_active = false`), şifre doğru | 403 | 403, oturum kapatılır | 401 |
+| E-posta doğrulanmamış | **İzinli** (`email_verified: false` döner) | İzinli | İzinli |
+| Şifre sıfırlandı veya `all_sessions` ile çıkış yapıldı | Yeni şifreyle izinli | Eski token'lar 401 | Eski erişim token'ları 401 |
+| Tek oturum çıkışı veya çalınan token tespiti | İzinli | O oturumun token'ları 401 | O oturumun erişim token'ı 401 |
+
+E-posta doğrulaması şimdilik hiçbir işlemi engellemez. Uygulama `email_verified: false` iken kullanıcıya hatırlatma gösterebilir. İleride zorunlu yapılırsa bu tablo güncellenecektir.
+
+**E-posta gönderimi:** Projede henüz e-posta sağlayıcısı yoktur. Geliştirme ortamında e-postalar (kodlar dahil) sunucu günlüğüne yazılır; canlı ortamda sağlayıcı bağlanana kadar e-posta gönderilmez. Kodlar veritabanında yalnızca SHA-256 olarak saklanır.
+
+---
+
+## 4. Sensör ölçümleri
+
+### 4.1. Sensör verisi gönderme (tekli veya toplu)
+
+**POST** `/me/devices/:deviceId/measurements`
+
+Telefon BLE paketlerini biriktirip gönderebilir. Bir istekte en az 1, en fazla 60 ölçüm gönderilir. Bağlantı yoksa telefon paketleri tamponlar ve bağlantı gelince sırayla gönderir.
+
+Request:
+
+```json
+{
+  "measurements": [
+    {
+      "sample_id": "6f1c2a7e-2b9d-4c51-9b7e-0f3a1d2c4b5e",
+      "measured_at": "2026-12-02T12:30:15.250Z",
+      "activity_code": "slow_walk",
+      "config_version": 3,
+      "heart_rate_bpm": 78,
+      "heart_rate_valid": true,
+      "spo2_percent": 98,
+      "spo2_valid": true,
+      "gsr_change_pct": 12,
+      "gsr_baseline_valid": true,
+      "fall_candidate": false,
+      "severity_level": 0
+    },
+    {
+      "sample_id": "0b7d4e1a-93c2-4f8e-a1d6-5c2b9e7f3a10",
+      "measured_at": "2026-12-02T12:30:16.251Z",
+      "activity_code": "slow_walk",
+      "config_version": 3,
+      "heart_rate_bpm": null,
+      "heart_rate_valid": false,
+      "spo2_percent": null,
+      "spo2_valid": false,
+      "gsr_change_pct": null,
+      "gsr_baseline_valid": false,
+      "fall_candidate": false,
+      "severity_level": 0
+    }
+  ]
+}
+```
+
+**Alan kuralları**
+
+| Alan | Tür | Zorunlu | Kural |
+|---|---|---|---|
+| `sample_id` | string | Evet | 1–64 karakter. Telefon üretir (küçük harf UUID v4 önerilir; benzersizlik büyük/küçük harf duyarsızdır). Cihaz başına benzersiz; yeniden gönderimde değişmez |
+| `measured_at` | ISO 8601 UTC | Evet | Bölüm 13 |
+| `activity_code` | string | Evet | 2.3 tablosundaki kodlardan biri |
+| `config_version` | integer \| null | Evet | Cihaza uygulanmış ayar sürümü (1–4294967295 tamsayı); bilinmiyorsa `null` |
+| `heart_rate_bpm` | number \| null | Evet | `heart_rate_valid = true` ise 30–250 arası, değilse `null` |
+| `heart_rate_valid` | boolean | Evet | JSON boolean; `"false"` gibi metinler 422 alır |
+| `spo2_percent` | number \| null | Evet | `spo2_valid = true` ise 0–100, değilse `null` |
+| `spo2_valid` | boolean | Evet | |
+| `gsr_change_pct` | number \| null | Evet | `gsr_baseline_valid = true` ise 0–999, değilse `null` |
+| `gsr_baseline_valid` | boolean | Evet | |
+| `fall_candidate` | boolean | Evet | |
+| `severity_level` | integer | Evet | `0`, `1` veya `2` |
+| `fall_detected` | boolean \| null | Hayır | Kesinleşmiş düşme tespiti; gönderilmezse `null` (bilinmeyen durum `false` uydurulmaz) |
+| `impact_g` | number \| null | Hayır | Darbe büyüklüğü (g cinsinden, 0–1000); gönderilmezse `null` (`-1` kabul edilmez) |
+| `gsr_raw` | integer \| null | Hayır | Ham GSR ADC değeri (0–4294967295 tamsayı); gönderilmezse `null` |
+| `gsr_valid` | boolean | Hayır | Gönderilirse `gsr_raw` / `gsr_change_pct` ile tutarlı olmalıdır; gönderilmezse otomatik belirlenir |
+| `stress_index` | number \| null | Hayır | Stres indeksi (0–1000); gönderilmezse `null` |
+| `stress_valid` | boolean | Hayır | Gönderilirse `stress_index` ile tutarlı olmalıdır; gönderilmezse otomatik belirlenir |
+| `movement` | string \| null | Hayır | Hareket etiketi (1–32 karakter); gönderilmezse `null` (`'unknown'` uydurulmaz) |
+| `wear_detected` | boolean \| null | Hayır | Bileklik takılı bilgisi; gönderilmezse `null` |
+
+- Herhangi bir öğede `-1`, aralık dışı değer, eksik zorunlu alan veya geçerlilik bayrağıyla çelişen değer varsa **istek bütünüyle 422** döner. `error.details` hatalı öğelerin sırasını (`index`) ve alanını listeler.
+
+Response – HTTP 200:
+
+```json
+{
+  "success": true,
+  "message": "Sensör verileri işlendi.",
+  "data": {
+    "device_id": "1",
+    "created_count": 1,
+    "duplicate_count": 1,
+    "conflict_count": 0,
+    "results": [
+      {
+        "sample_id": "6f1c2a7e-2b9d-4c51-9b7e-0f3a1d2c4b5e",
+        "status": "created",
+        "measurement_id": "501",
+        "measured_at": "2026-12-02T12:30:15.250Z",
+        "received_at": "2026-12-02T12:30:17.020Z"
+      },
+      {
+        "sample_id": "0b7d4e1a-93c2-4f8e-a1d6-5c2b9e7f3a10",
+        "status": "duplicate",
+        "measurement_id": "502",
+        "measured_at": "2026-12-02T12:30:16.251Z",
+        "received_at": "2026-12-02T12:30:16.900Z"
+      }
+    ]
+  }
+}
+```
+
+**Tekrar (idempotency) kuralları**
+
+| `status` | Anlamı | Telefonun yapacağı |
+|---|---|---|
+| `created` | Yeni kaydedildi | Tampondan sil |
+| `duplicate` | Aynı `sample_id` aynı içerikle zaten var | Tampondan sil |
+| `conflict` | Aynı `sample_id` farklı içerikle var; yeni veri **kaydedilmedi** | Tampondan sil, hata günlüğüne yaz |
+
+- İçerik karşılaştırması, değerler veritabanı hassasiyetine yuvarlandıktan sonra yapılır. Böylece fazla ondalıklı değerler tekrar gönderildiğinde yanlış `conflict` oluşmaz.
+- Ölçüm kaydedilince cihazın `last_seen_at` alanı güncellenir (yalnızca `measured_at` mevcut `last_seen_at`'ten yeniyse).
+- Sunucu yaşamsal değer olaylarını bu uçta üretir (bölüm 7.2).
+
+### 4.2. Son ölçümü getirme
+
+**GET** `/me/measurements/latest`
+**GET** `/users/:id/measurements/latest` (yakın)
 
 Response:
 
@@ -312,27 +838,54 @@ Response:
     "measurement": {
       "id": "501",
       "device_id": "1",
-      "sample_id": "SAMPLE-000001",
-      "measured_at": "2026-11-08T12:30:15.250Z",
-      "received_at": "2026-11-08T12:30:15.500Z",
-      "heart_rate_bpm": 78.5,
-      "spo2_percent": 98.0,
-      "gsr_raw": 1250,
-      "stress_index": 32.5,
-      "movement": "walking",
-      "wear_detected": true,
+      "profile_id": "12",
+      "sample_id": "6f1c2a7e-2b9d-4c51-9b7e-0f3a1d2c4b5e",
+      "measured_at": "2026-12-02T12:30:15.250Z",
+      "received_at": "2026-12-02T12:30:17.020Z",
+      "activity_code": "slow_walk",
+      "config_version": 3,
+      "heart_rate_bpm": 78,
       "heart_rate_valid": true,
+      "spo2_percent": 98,
       "spo2_valid": true,
+      "gsr_change_pct": 12,
+      "gsr_baseline_valid": true,
+      "gsr_raw": null,
       "gsr_valid": true,
-      "stress_valid": true
+      "stress_index": null,
+      "stress_valid": false,
+      "fall_candidate": false,
+      "fall_detected": null,
+      "impact_g": null,
+      "severity_level": 0,
+      "movement": null,
+      "wear_detected": null
+    },
+    "last_valid": {
+      "heart_rate_bpm": { "value": 78, "measured_at": "2026-12-02T12:30:15.250Z" },
+      "spo2_percent": { "value": 98, "measured_at": "2026-12-02T12:30:15.250Z" },
+      "gsr_change_pct": { "value": 12, "measured_at": "2026-12-02T12:30:15.250Z" }
     }
   }
 }
 ```
 
-### 4.3. Sensör geçmişini getirme
+- `measurement`: `measured_at`'e göre en yeni paket. Hiç ölçüm yoksa `null`.
+- `last_valid`: En son paket geçersiz olsa bile her sensörün son geçerli değeri. Uygulama ekranda "son geçerli nabız" göstermek için bunu kullanır. Değer yoksa ilgili alan `null` olur.
 
-**GET** `/users/:id/measurements?start_date=2026-11-01T00:00:00.000Z&end_date=2026-11-08T23:59:59.999Z&page=1&limit=20`
+### 4.3. Ölçüm geçmişi
+
+**GET** `/me/measurements?start_date=2026-12-01T00:00:00.000Z&end_date=2026-12-02T23:59:59.999Z&device_id=1&page=1&limit=50`
+**GET** `/users/:id/measurements?...` (yakın)
+
+| Parametre | Zorunlu | Kural |
+|---|---|---|
+| `start_date`, `end_date` | Hayır | ISO 8601 UTC; `measured_at` üzerinde kapsayıcı filtre. `start_date > end_date` ise 400 |
+| `device_id` | Hayır | Yalnızca o cihaz |
+| `page` | Hayır | Varsayılan 1 |
+| `limit` | Hayır | Varsayılan 20, en fazla 100 |
+
+Sıralama: `measured_at DESC, id DESC`.
 
 Response:
 
@@ -345,24 +898,33 @@ Response:
       {
         "id": "501",
         "device_id": "1",
-        "sample_id": "SAMPLE-000001",
-        "measured_at": "2026-11-08T12:30:15.250Z",
-        "received_at": "2026-11-08T12:30:15.500Z",
-        "heart_rate_bpm": 78.5,
-        "spo2_percent": 98.0,
-        "gsr_raw": 1250,
-        "stress_index": 32.5,
-        "movement": "walking",
-        "wear_detected": true,
+        "profile_id": "12",
+        "sample_id": "6f1c2a7e-2b9d-4c51-9b7e-0f3a1d2c4b5e",
+        "measured_at": "2026-12-02T12:30:15.250Z",
+        "received_at": "2026-12-02T12:30:17.020Z",
+        "activity_code": "slow_walk",
+        "config_version": 3,
+        "heart_rate_bpm": 78,
         "heart_rate_valid": true,
+        "spo2_percent": 98,
         "spo2_valid": true,
+        "gsr_change_pct": 12,
+        "gsr_baseline_valid": true,
+        "gsr_raw": null,
         "gsr_valid": true,
-        "stress_valid": true
+        "stress_index": null,
+        "stress_valid": false,
+        "fall_candidate": false,
+        "fall_detected": null,
+        "impact_g": null,
+        "severity_level": 0,
+        "movement": null,
+        "wear_detected": null
       }
     ],
     "pagination": {
       "page": 1,
-      "limit": 20,
+      "limit": 50,
       "total": 1,
       "total_pages": 1
     }
@@ -370,15 +932,125 @@ Response:
 }
 ```
 
-**Önemli:** `measurements` tablosunda `created_at` ve `updated_at` bulunmuyor. Bu nedenle ölçüm kayıtlarında `measured_at` ve `received_at` kullanılacaktır.
+`measurements` tablosunda `created_at` ve `updated_at` yoktur; ölçüm kayıtlarında `measured_at` ve `received_at` kullanılır.
+
+### 4.4. Profil ve bileklik ile toplu ölçüm gönderme (kısmi başarı)
+
+**POST** `/measurements/batch`
+
+Flutter uygulamasının BLE üzerinden biriktirdiği ölçümleri seçili profil ve eşleşmiş bileklik bağlamında topluca göndermesi için birincil uçtur. Tek istekte **1–100** ölçüm gönderilebilir. 4.1'deki `/me/devices/:deviceId/measurements` ucu geriye dönük uyumluluk için korunur ve aynı çekirdek kayıt/tekrar/olay mantığını kullanır.
+
+Request:
+
+```json
+{
+  "profile_id": "12",
+  "device_id": "5",
+  "measurements": [
+    {
+      "sample_id": "unique-id-001",
+      "measured_at": "2026-12-03T00:30:00.000Z",
+      "heart_rate": 78,
+      "spo2": 98,
+      "gsr_change": 12,
+      "fall_candidate": 0,
+      "level": 1
+    },
+    {
+      "sample_id": "unique-id-002",
+      "measured_at": "2026-12-03T00:30:01.000Z",
+      "heart_rate": null,
+      "spo2": null,
+      "gsr_change": null,
+      "fall_candidate": 0,
+      "level": 0
+    }
+  ]
+}
+```
+
+**Zarf (üst düzey) kuralları** (ihlalinde tüm istek hata döner):
+- `profile_id` ve `device_id`: pozitif kimlik (string `"12"` veya tamsayı `12` kabul edilir; yanıtta string döner). Eksik/geçersiz biçim → 422.
+- `measurements`: 1–100 öğeli dizi; aksi hâlde → 422.
+- `follower` rolü → 403; pasif hesap → 401.
+- Bileklik veya profil bu kullanıcıya ait değilse, bileklik pasif/emekli ise ya da profil silinmişse → 404.
+- Bileklik **şu an** belirtilen `profile_id` profiline atanmış değilse (atanmamış veya başka profile atanmışsa) → 409 `CONFLICT`.
+
+**Öğe kuralları** (ihlalinde yalnızca ilgili öğe `failed` olur, diğer geçerli öğeler kaydedilir):
+
+| Alan | Tür | Zorunlu | Veritabanı karşılığı ve kural |
+|---|---|---|---|
+| `sample_id` | string | Evet | 1–64 karakter; bileklik başına benzersiz (küçük harf UUID v4 önerilir; büyük/küçük harf duyarsızdır, yeniden gönderimde aynı kalır) |
+| `measured_at` | ISO 8601 UTC | Evet | Bölüm 13 (milisaniye/mikrosaniye dahil 1–9 kesir basamağı kabul edilir; en fazla 5 dk ileri, en fazla 7 gün geri); `received_at` sunucuda yazılır |
+| `heart_rate` | number \| null | Evet | `heart_rate_bpm` (30–250) + `heart_rate_valid` (`null` ise `false`, `-1` kabul edilmez) |
+| `spo2` | number \| null | Evet | `spo2_percent` (0–100) + `spo2_valid` (`null` ise `false`, `-1` kabul edilmez) |
+| `gsr_change` | number \| null | Evet | `gsr_change_pct` (0–999) + `gsr_baseline_valid` (`null` ise `false`, `-1` kabul edilmez) |
+| `fall_candidate` | `0` \| `1` \| boolean | Evet | `fall_candidate` (`1` / `true` → `true`, `0` / `false` → `false`) |
+| `level` | integer | Evet | `severity_level` (`0`, `1` veya `2`) |
+| `activity_code` | string \| null | Hayır | Gönderilirse 2.3 tablosundaki kodlardan biri; gönderilmezse `null` |
+| `config_version` | integer \| null | Hayır | Gönderilirse 1–4294967295 tamsayı; gönderilmezse `null` |
+| `fall_detected` | `0` \| `1` \| boolean \| null | Hayır | Kesinleşmiş düşme tespiti (`fall_detected`); gönderilmezse `null` |
+| `impact_g` | number \| null | Hayır | Darbe büyüklüğü (`impact_g`, 0–1000 g); gönderilmezse `null` (`-1` kabul edilmez) |
+| `gsr_raw` | integer \| null | Hayır | Ham GSR ADC değeri (`gsr_raw`, 0–4294967295 tamsayı); gönderilmezse `null` |
+| `stress_index` | number \| null | Hayır | Stres indeksi (`stress_index`, 0–1000); gönderilmezse `null` |
+| `movement` | string \| null | Hayır | Hareket etiketi (`movement`, 1–32 karakter); gönderilmezse `null` (yapay `'unknown'` uydurulmaz) |
+| `wear_detected` | `0` \| `1` \| boolean \| null | Hayır | Bileklik temas/takılı bilgisi (`wear_detected`); gönderilmezse `null` |
+| `*_valid` (`heart_rate_valid`, `spo2_valid`, `gsr_baseline_valid`, `gsr_valid`, `stress_valid`) | `0` \| `1` \| boolean | Hayır | Gönderilmezse ilgili sensör değerinin dolu olup olmadığından otomatik belirlenir; gönderilirse değerle çelişmemelidir |
+
+Response – HTTP 200:
+
+```json
+{
+  "success": true,
+  "message": "Toplu ölçüm verileri işlendi.",
+  "data": {
+    "profile_id": "12",
+    "device_id": "5",
+    "total_count": 3,
+    "saved_count": 1,
+    "duplicate_count": 1,
+    "failed_count": 1,
+    "results": [
+      {
+        "sample_id": "unique-id-001",
+        "status": "saved",
+        "measurement_id": "501"
+      },
+      {
+        "sample_id": "unique-id-002",
+        "status": "duplicate",
+        "measurement_id": "500"
+      },
+      {
+        "sample_id": "unique-id-003",
+        "status": "failed",
+        "measurement_id": null,
+        "error": [
+          { "field": "heart_rate", "reason": "-1 kabul edilmez; geçersiz ölçüm için null gönderin." }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**Öğe sonuç durumları (`status`)**
+
+| `status` | Anlamı | Uygulamanın yapacağı |
+|---|---|---|
+| `saved` | Yeni ölçüm kaydedildi (`profile_id` ile birlikte) | Tampondan sil |
+| `duplicate` | Aynı `sample_id` aynı profil ve içerikle zaten kayıtlı; ikinci kayıt oluşturulmadı | Tampondan sil |
+| `failed` | Alan doğrulama hatası (`measurement_id: null`) veya aynı `sample_id` farklı içerik/farklı profil altında kayıtlı (`measurement_id` dolu); `error` dizisi nedenleri listeler | Tampondan sil, hata günlüğüne yaz |
+
+- Cihazın `last_seen_at` alanı yalnızca en az bir öğe `saved` olduğunda güncellenir.
+- 10 dakikadan yeni ve `level = 2` olan geçerli ölçümler, 4.1 ile aynı şekilde sunucu yaşamsal değer olaylarını üretir (7.2).
 
 ---
 
 ## 5. Sağlık özeti
 
-### 5.1. Sağlık özetini getirme
-
-**GET** `/users/:id/summary`
+**GET** `/me/summary`
+**GET** `/users/:id/summary` (yakın)
 
 Response:
 
@@ -389,35 +1061,52 @@ Response:
   "data": {
     "user_id": "1",
     "latest_measurement": {
-      "heart_rate_bpm": 78.5,
-      "spo2_percent": 98.0,
-      "gsr_raw": 1250,
-      "stress_index": 32.5,
-      "movement": "walking",
-      "measured_at": "2026-11-08T12:30:15.250Z",
-      "received_at": "2026-11-08T12:30:15.500Z"
+      "profile_id": "12",
+      "heart_rate_bpm": 78,
+      "heart_rate_valid": true,
+      "spo2_percent": 98,
+      "spo2_valid": true,
+      "gsr_change_pct": 12,
+      "gsr_baseline_valid": true,
+      "fall_candidate": false,
+      "fall_detected": null,
+      "impact_g": null,
+      "severity_level": 0,
+      "activity_code": "slow_walk",
+      "measured_at": "2026-12-02T12:30:15.250Z",
+      "received_at": "2026-12-02T12:30:17.020Z"
+    },
+    "last_valid": {
+      "heart_rate_bpm": { "value": 78, "measured_at": "2026-12-02T12:30:15.250Z" },
+      "spo2_percent": { "value": 98, "measured_at": "2026-12-02T12:30:15.250Z" },
+      "gsr_change_pct": { "value": 12, "measured_at": "2026-12-02T12:30:15.250Z" }
     },
     "device": {
       "id": "1",
       "name": "Ülgen Akıllı Bileklik",
-      "battery_level": 85,
-      "is_active": true,
-      "last_seen_at": "2026-11-08T12:30:00.000Z",
-      "created_at": "2026-11-08T12:00:00.000Z",
-      "updated_at": "2026-11-08T12:30:00.000Z"
+      "battery_level": null,
+      "active_activity_code": "slow_walk",
+      "last_seen_at": "2026-12-02T12:30:15.250Z",
+      "is_connected": true,
+      "created_at": "2026-12-02T12:00:00.000Z",
+      "updated_at": "2026-12-02T12:30:15.250Z"
     },
     "active_event_count": 0
   }
 }
 ```
 
+- `device`: Kullanıcının en son görülen aktif cihazı. Cihaz yoksa `null`.
+- `active_event_count`: `pending` veya `escalated` durumundaki, `is_test = false` olayların sayısı.
+
 ---
 
-## 6. Sağlık eşik değerleri
+## 6. Eşik değerleri ve cihaz ayarı
 
-### 6.1. Eşik değerlerini getirme
+### 6.1. Fizyolojik eşikleri getirme
 
-**GET** `/users/:id/thresholds`
+**GET** `/me/thresholds`
+**GET** `/users/:id/thresholds` (yakın, salt okuma)
 
 Response:
 
@@ -427,62 +1116,292 @@ Response:
   "message": "Eşik değerleri getirildi.",
   "data": {
     "user_id": "1",
-    "min_heart_rate_bpm": 50,
-    "max_heart_rate_bpm": 120,
-    "min_spo2_percent": 90,
-    "fall_impact_threshold_g": 2.5,
-    "stress_threshold": 70,
-    "is_enabled": true,
-    "created_at": "2026-11-08T12:00:00.000Z",
-    "updated_at": "2026-11-08T12:00:00.000Z"
+    "hr_critical_low_bpm": 50,
+    "hr_warning_low_bpm": 60,
+    "hr_warning_high_bpm": 100,
+    "hr_critical_high_bpm": 120,
+    "spo2_critical_low_percent": 91,
+    "spo2_warning_low_percent": 95,
+    "gsr_warning_delta_pct": 10,
+    "gsr_high_delta_pct": 20,
+    "is_enabled": false,
+    "config_version": 1,
+    "created_at": "2026-12-02T12:00:00.000Z",
+    "updated_at": "2026-12-02T12:00:00.000Z"
   }
 }
 ```
 
-### 6.2. Eşik değerlerini güncelleme
+Örnekteki değerler firmware varsayılanlarıdır ve kayıtta bu değerlerle oluşturulur. Klinik olarak doğrulanmış kişisel eşikler değildir.
 
-**PUT** `/users/:id/thresholds`
+**Firmware ile aynı karşılaştırma kuralları**
+
+| Durum | Uyarı | Kritik |
+|---|---|---|
+| Nabız düşük | `hr < hr_warning_low_bpm` | `hr < hr_critical_low_bpm` |
+| Nabız yüksek | `hr > hr_warning_high_bpm` | `hr >= hr_critical_high_bpm` |
+| SpO₂ düşük | `spo2_critical_low_percent < spo2 <= spo2_warning_low_percent` | `spo2 <= spo2_critical_low_percent` |
+| GSR | `gsr_change_pct >= gsr_warning_delta_pct` | `gsr_change_pct >= gsr_high_delta_pct` (yalnızca bilgi; olay üretmez) |
+
+### 6.2. Fizyolojik eşikleri güncelleme
+
+**PUT** `/me/thresholds`
+
+**Tam değiştirme:** Tüm alanlar zorunludur. Eksik alan 422 döner, `null`'a çevrilmez.
 
 Request:
 
 ```json
 {
-  "min_heart_rate_bpm": 50,
-  "max_heart_rate_bpm": 120,
-  "min_spo2_percent": 90,
-  "fall_impact_threshold_g": 2.5,
-  "stress_threshold": 70,
+  "hr_critical_low_bpm": 50,
+  "hr_warning_low_bpm": 60,
+  "hr_warning_high_bpm": 100,
+  "hr_critical_high_bpm": 120,
+  "spo2_critical_low_percent": 91,
+  "spo2_warning_low_percent": 95,
+  "gsr_warning_delta_pct": 10,
+  "gsr_high_delta_pct": 20,
   "is_enabled": true
 }
 ```
+
+**Geçerlilik aralıkları** (firmware `validConfig()` ile aynı; aksi hâlde cihaz `CFG_ERR,RANGE` döner):
+
+| Kural |
+|---|
+| `30 <= hr_critical_low_bpm < hr_warning_low_bpm` |
+| `35 <= hr_warning_low_bpm < hr_warning_high_bpm` |
+| `hr_warning_high_bpm <= 180` ve `hr_warning_high_bpm < hr_critical_high_bpm <= 220` |
+| `70 <= spo2_critical_low_percent < spo2_warning_low_percent <= 100` |
+| `1 <= gsr_warning_delta_pct < gsr_high_delta_pct <= 999` |
+| `is_enabled`: JSON boolean |
+
+Response: 6.1 ile aynı yapı, `config_version` bir artmış olarak döner.
+
+`is_enabled = false` iken sunucu yaşamsal değer olayı üretmez (7.2). Cihaz kendi `severity_level` hesabını yine yapar.
+
+### 6.3. Düşme eşiklerini listeleme
+
+**GET** `/me/fall-thresholds`
 
 Response:
 
 ```json
 {
   "success": true,
-  "message": "Eşik değerleri güncellendi.",
+  "message": "Düşme eşikleri getirildi.",
   "data": {
-    "user_id": "1",
-    "min_heart_rate_bpm": 50,
-    "max_heart_rate_bpm": 120,
-    "min_spo2_percent": 90,
-    "fall_impact_threshold_g": 2.5,
-    "stress_threshold": 70,
-    "is_enabled": true,
-    "created_at": "2026-11-08T12:00:00.000Z",
-    "updated_at": "2026-11-08T12:40:00.000Z"
+    "config_version": 1,
+    "fall_thresholds": [
+      {
+        "activity_code": "rest",
+        "freefall_threshold_mps2": 3.0,
+        "impact_threshold_mps2": 18.0,
+        "still_std_threshold_mps2": 1.4,
+        "still_duration_ms": 1000,
+        "created_at": "2026-12-02T12:00:00.000Z",
+        "updated_at": "2026-12-02T12:00:00.000Z"
+      }
+    ]
   }
 }
 ```
+
+Liste her zaman 2.3'teki 9 aktivitenin hepsini içerir. Hepsi kayıtta firmware varsayılanlarıyla (3.0 / 18.0 / 1.4 / 1000) oluşturulur.
+
+| Alan | Birim | Anlamı (firmware düşme durum makinesi) |
+|---|---|---|
+| `freefall_threshold_mps2` | m/s² | İvme büyüklüğü bunun altına inerse serbest düşüş adayı |
+| `impact_threshold_mps2` | m/s² | Serbest düşüşten sonra 1,5 sn içinde bunun üstüne çıkarsa darbe |
+| `still_std_threshold_mps2` | m/s² | Darbeden sonra ivme standart sapması bunun altındaysa hareketsiz |
+| `still_duration_ms` | ms | Hareketsizliğin düşme adayı sayılması için gereken süre |
+
+### 6.4. Tek aktivitenin düşme eşiğini getirme / güncelleme
+
+**GET** `/me/fall-thresholds/:activity_code`
+**PUT** `/me/fall-thresholds/:activity_code`
+
+PUT request (tam değiştirme, tüm alanlar zorunlu):
+
+```json
+{
+  "freefall_threshold_mps2": 3.0,
+  "impact_threshold_mps2": 18.0,
+  "still_std_threshold_mps2": 1.4,
+  "still_duration_ms": 1000
+}
+```
+
+**Geçerlilik aralıkları** (firmware ile aynı):
+
+| Kural |
+|---|
+| `0.5 <= freefall_threshold_mps2 <= 5.0` |
+| `5.0 <= impact_threshold_mps2 <= 60.0` ve `impact_threshold_mps2 > freefall_threshold_mps2` |
+| `0.1 <= still_std_threshold_mps2 <= 5.0` |
+| `300 <= still_duration_ms <= 5000` (tamsayı) |
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Düşme eşiği güncellendi.",
+  "data": {
+    "activity_code": "slow_walk",
+    "freefall_threshold_mps2": 3.0,
+    "impact_threshold_mps2": 20.0,
+    "still_std_threshold_mps2": 1.4,
+    "still_duration_ms": 1000,
+    "config_version": 4,
+    "created_at": "2026-12-02T12:00:00.000Z",
+    "updated_at": "2026-12-02T12:45:00.000Z"
+  }
+}
+```
+
+Geçersiz `activity_code` 404 döner.
+
+### 6.5. Cihaza yazılacak ayarı getirme
+
+**GET** `/me/device-config/:activity_code`
+
+Fizyolojik eşikleri ve seçilen aktivitenin düşme eşiğini tek ayar seti olarak, BLE komutlarıyla birlikte döndürür.
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Cihaz ayarı hazırlandı.",
+  "data": {
+    "activity_code": "slow_walk",
+    "activity_id": 1,
+    "config_version": 4,
+    "ble_commands": [
+      "BEGIN",
+      "ACT,1",
+      "HR,50,60,100,120",
+      "O2,91,95",
+      "GS,10,20",
+      "F1,3.0,20.0",
+      "F2,1.4,1000",
+      "COMMIT"
+    ]
+  }
+}
+```
+
+**`config_version` kuralı:** Kullanıcı başına tek bir sayaçtır. Fizyolojik eşiklerde veya herhangi bir düşme eşiğinde yapılan her PUT sayacı bir artırır. Telefon `CFG_OK` aldıktan sonra bu değeri heartbeat'te `applied_config_version` olarak ve ölçümlerde `config_version` olarak gönderir.
 
 ---
 
 ## 7. Acil durum olayları
 
-### 7.1. Acil durumları listeleme
+### Olay türleri ve kaynakları
 
-**GET** `/users/:id/events?page=1&limit=20`
+| `event_type` | Kaynak | Geri sayım |
+|---|---|---|
+| `fall` | Telefon, `fall_candidate` yükselen kenarında (7.1) | Evet (varsayılan 30 sn) |
+| `manual_sos` | Telefon, BLE `SOS` mesajında (7.1) | **Hayır.** Doğrudan `escalated` |
+| `high_heart_rate` | Sunucu, ölçümden (7.2) | Evet |
+| `low_heart_rate` | Sunucu, ölçümden (7.2) | Evet |
+| `low_spo2` | Sunucu, ölçümden (7.2) | Evet |
+
+`high_stress` v1.2'de kaldırılmıştır. Stres algoritması ve ölçeği kararlaştırıldığında yeniden eklenebilir.
+
+**Durumlar:** `pending`, `cancelled`, `escalated`, `resolved`
+
+```text
+pending ──(kullanıcı iptal eder)──────────▶ cancelled
+pending ──(deadline_at geçer, sunucu)─────▶ escalated ──(kullanıcı çözer)──▶ resolved
+pending ──(kullanıcı çözer)───────────────▶ resolved
+manual_sos ─(oluşturulunca)───────────────▶ escalated
+```
+
+**Tekrar önleme:** Bir kullanıcının aynı türde `pending` veya `escalated` (ve `is_test = false`) bir olayı varken aynı türde yeni olay açılmaz. İstek mevcut olayı döndürür (`deduplicated: true`).
+
+### 7.1. Telefondan olay oluşturma
+
+**POST** `/me/devices/:deviceId/events`
+
+Telefonun gönderebileceği türler: `fall`, `manual_sos`. Diğer türler 422 döner, çünkü sunucu onları ölçümlerden kendisi üretir. Böylece aynı olay iki kez açılmaz.
+
+Request:
+
+```json
+{
+  "event_key": "c3a1e2d4-7b8f-4e6a-9d1c-2f3b4a5c6d7e",
+  "event_type": "fall",
+  "detected_at": "2026-12-02T12:30:00.000Z",
+  "activity_code": "slow_walk",
+  "measurement_sample_id": "6f1c2a7e-2b9d-4c51-9b7e-0f3a1d2c4b5e"
+}
+```
+
+| Alan | Zorunlu | Kural |
+|---|---|---|
+| `event_key` | Evet | Telefonun ürettiği UUID, 1–64 karakter. Cihaz başına benzersiz; yeniden gönderimde aynı kalır |
+| `event_type` | Evet | `fall` veya `manual_sos` |
+| `detected_at` | Evet | Telefonun BLE olayını aldığı an; bölüm 13'teki zaman kuralları geçerli |
+| `activity_code` | Evet | 2.3 tablosu |
+| `measurement_sample_id` | Hayır | Olayı tetikleyen ölçümün `sample_id`'si. Bulunursa `measurement_id` bağlanır, bulunmazsa `null` kalır |
+
+Response – yeni olay HTTP 201, aynı `event_key` veya tekrar önleme HTTP 200:
+
+```json
+{
+  "success": true,
+  "message": "Acil durum olayı oluşturuldu.",
+  "data": {
+    "deduplicated": false,
+    "event": {
+      "id": "25",
+      "user_id": "1",
+      "device_id": "1",
+      "measurement_id": "501",
+      "event_key": "c3a1e2d4-7b8f-4e6a-9d1c-2f3b4a5c6d7e",
+      "event_type": "fall",
+      "activity_code": "slow_walk",
+      "is_test": false,
+      "status": "pending",
+      "detected_at": "2026-12-02T12:30:00.000Z",
+      "countdown_seconds": 30,
+      "deadline_at": "2026-12-02T12:30:31.000Z",
+      "resolved_at": null,
+      "resolution_reason": null,
+      "created_at": "2026-12-02T12:30:01.000Z",
+      "updated_at": "2026-12-02T12:30:01.000Z"
+    }
+  }
+}
+```
+
+- `deadline_at` = sunucunun olayı kabul ettiği an + `countdown_seconds`. `detected_at`'e göre hesaplanmaz; geç gelen olayın geri sayımı kısalmaz.
+- `manual_sos`: `countdown_seconds = 0`, `deadline_at = created_at`, `status = escalated`. Acil kişi bildirimleri hemen kuyruğa girer.
+- `activity_code = safe_fall_test` ise `is_test = true` olur. Geri sayım ve durum geçişleri normal işler (uygulama testi için), ancak **acil kişilere bildirim oluşturulmaz** ve olay `active_event_count`'a sayılmaz. Bu kural `manual_sos` için de geçerlidir.
+
+### 7.2. Sunucunun ölçümden olay üretmesi
+
+4.1 ve 4.4'te kaydedilen her ölçüm için, kullanıcının `is_enabled = true` olması şartıyla:
+
+| Koşul | Olay |
+|---|---|
+| `severity_level = 2` ve `heart_rate_valid` ve `heart_rate_bpm >= hr_critical_high_bpm` | `high_heart_rate` |
+| `severity_level = 2` ve `heart_rate_valid` ve `heart_rate_bpm < hr_critical_low_bpm` | `low_heart_rate` |
+| `severity_level = 2` ve `spo2_valid` ve `spo2_percent <= spo2_critical_low_percent` | `low_spo2` |
+
+- `severity_level = 2` şartı, cihazın uyguladığı 5 saniyelik kalıcılık kuralını korur. Tek bir hatalı paket olay açmaz.
+- Tekrar önleme kuralı geçerlidir. Kritik durum sürse bile aynı türde açık olay varken yenisi açılmaz.
+- Sunucu olaylarında `event_key = "srv-<sample_id>-<event_type>"`, `detected_at = measured_at`.
+- Toplu yüklemede `measured_at`'i 10 dakikadan eski ölçümler olay üretmez (geç gelen tampon verisi eski bir durum için alarm başlatmaz). Bunlar yalnızca kaydedilir.
+
+### 7.3. Olayları listeleme
+
+**GET** `/me/events?status=pending&page=1&limit=20`
+**GET** `/users/:id/events?page=1&limit=20` (yakın)
+
+`status` opsiyoneldir. Sıralama: `detected_at DESC, id DESC`.
 
 Response:
 
@@ -497,40 +1416,33 @@ Response:
         "user_id": "1",
         "device_id": "1",
         "measurement_id": "501",
-        "event_key": "EVENT-000025",
+        "event_key": "c3a1e2d4-7b8f-4e6a-9d1c-2f3b4a5c6d7e",
         "event_type": "fall",
+        "activity_code": "slow_walk",
+        "is_test": false,
         "status": "pending",
-        "detected_at": "2026-11-08T12:30:00.000Z",
+        "detected_at": "2026-12-02T12:30:00.000Z",
         "countdown_seconds": 30,
-        "deadline_at": "2026-11-08T12:30:30.000Z",
+        "deadline_at": "2026-12-02T12:30:31.000Z",
         "resolved_at": null,
         "resolution_reason": null,
-        "created_at": "2026-11-08T12:30:00.000Z",
-        "updated_at": "2026-11-08T12:30:00.000Z"
+        "created_at": "2026-12-02T12:30:01.000Z",
+        "updated_at": "2026-12-02T12:30:01.000Z"
       }
-    ]
+    ],
+    "pagination": {
+      "page": 1,
+      "limit": 20,
+      "total": 1,
+      "total_pages": 1
+    }
   }
 }
 ```
 
-Olası `event_type` değerleri:
+### 7.4. Olayı iptal etme / çözme
 
-- `fall`
-- `high_heart_rate`
-- `low_heart_rate`
-- `low_spo2`
-- `high_stress`
-
-Olası `status` değerleri:
-
-- `pending`
-- `cancelled`
-- `escalated`
-- `resolved`
-
-### 7.2. Acil durum geri sayımını iptal etme
-
-**PUT** `/events/:id`
+**PUT** `/me/events/:id`
 
 Request:
 
@@ -541,6 +1453,13 @@ Request:
 }
 ```
 
+| `action` | İzin verilen durum | Sonuç |
+|---|---|---|
+| `cancel` | `pending` | `cancelled`; kuyruktaki geri sayım bildirimleri iptal edilir |
+| `resolve` | `pending`, `escalated` | `resolved` |
+
+Başka durumdaki olay 409 döner. `resolution_reason` opsiyoneldir, en fazla 255 karakter. Yalnızca olayın sahibi işlem yapabilir; yakın kişiler v1.2'de olayı değiştiremez.
+
 Response:
 
 ```json
@@ -550,15 +1469,15 @@ Response:
   "data": {
     "id": "25",
     "status": "cancelled",
-    "resolved_at": "2026-11-08T12:30:10.000Z",
+    "resolved_at": "2026-12-02T12:30:10.000Z",
     "resolution_reason": "Kullanıcı güvende olduğunu onayladı.",
-    "created_at": "2026-11-08T12:30:00.000Z",
-    "updated_at": "2026-11-08T12:30:10.000Z"
+    "created_at": "2026-12-02T12:30:01.000Z",
+    "updated_at": "2026-12-02T12:30:10.000Z"
   }
 }
 ```
 
-Geri sayım backend tarafından yönetilmelidir. Mobil uygulama kapalı olsa bile sunucu süreyi takip etmeli ve gerekli bildirimleri göndermelidir.
+Geri sayım backend tarafından yönetilir. Mobil uygulama kapalı olsa bile sunucu `deadline_at` geçen `pending` olayları `escalated` yapar ve bildirimleri gönderir (bölüm 11).
 
 ---
 
@@ -566,7 +1485,7 @@ Geri sayım backend tarafından yönetilmelidir. Mobil uygulama kapalı olsa bil
 
 ### 8.1. Kişileri listeleme
 
-**GET** `/users/:id/contacts`
+**GET** `/me/contacts`
 
 Response:
 
@@ -585,17 +1504,19 @@ Response:
         "priority": 1,
         "is_active": true,
         "phone_verified_at": null,
-        "created_at": "2026-11-08T12:00:00.000Z",
-        "updated_at": "2026-11-08T12:00:00.000Z"
+        "created_at": "2026-12-02T12:00:00.000Z",
+        "updated_at": "2026-12-02T12:00:00.000Z"
       }
     ]
   }
 }
 ```
 
-### 8.2. Acil durum kişisi ekleme
+Yalnızca aktif kişiler, `priority ASC, id ASC` sırasıyla döner.
 
-**POST** `/users/:id/contacts`
+### 8.2. Kişi ekleme
+
+**POST** `/me/contacts`
 
 Request:
 
@@ -608,30 +1529,15 @@ Request:
 }
 ```
 
-Response:
+- `linked_user_id` (uygulama kullanıcısı, push alır) veya `phone_number` (SMS alır) alanlarından en az biri zorunludur.
+- `phone_number` E.164 biçimindedir (`+905551112233`).
+- `priority` 1–65535 arası tamsayıdır; 1 en yüksek önceliktir.
 
-```json
-{
-  "success": true,
-  "message": "Acil durum kişisi eklendi.",
-  "data": {
-    "id": "10",
-    "user_id": "1",
-    "linked_user_id": null,
-    "full_name": "Ahmet Yılmaz",
-    "phone_number": "+905551112233",
-    "priority": 1,
-    "is_active": true,
-    "phone_verified_at": null,
-    "created_at": "2026-11-08T12:00:00.000Z",
-    "updated_at": "2026-11-08T12:00:00.000Z"
-  }
-}
-```
+Response – HTTP 201: 8.1'deki tek kişi nesnesi.
 
-### 8.3. Acil durum kişisini pasifleştirme
+### 8.3. Kişiyi pasifleştirme
 
-**DELETE** `/users/:id/contacts/:contactId`
+**DELETE** `/me/contacts/:contactId`
 
 Response:
 
@@ -642,19 +1548,23 @@ Response:
   "data": {
     "id": "10",
     "is_active": false,
-    "created_at": "2026-11-08T12:00:00.000Z",
-    "updated_at": "2026-11-08T13:00:00.000Z"
+    "created_at": "2026-12-02T12:00:00.000Z",
+    "updated_at": "2026-12-02T13:00:00.000Z"
   }
 }
 ```
+
+Acil kişi olmak veri görüntüleme izni vermez. Görüntüleme için bölüm 9 gerekir.
 
 ---
 
 ## 9. Kullanıcılar arası erişim izinleri
 
-### 9.1. Erişim isteği gönderme
+Veri sahibi (`owner`) bir yakınını (`viewer`) davet eder. Yakın kabul edince sahibin verisini `/users/:id/...` uçlarından **yalnızca okuyabilir**.
 
-**POST** `/users/:id/access`
+### 9.1. Erişim daveti gönderme
+
+**POST** `/me/access`
 
 Request:
 
@@ -664,7 +1574,7 @@ Request:
 }
 ```
 
-Response:
+Response – HTTP 201:
 
 ```json
 {
@@ -675,13 +1585,15 @@ Response:
     "owner_id": "1",
     "viewer_id": "2",
     "status": "pending",
-    "created_at": "2026-11-08T12:45:00.000Z",
-    "updated_at": "2026-11-08T12:45:00.000Z",
+    "created_at": "2026-12-02T12:45:00.000Z",
+    "updated_at": "2026-12-02T12:45:00.000Z",
     "accepted_at": null,
     "revoked_at": null
   }
 }
 ```
+
+`owner_id` token'dan alınır. Aynı kişiye `pending` veya `accepted` bir kayıt varsa 409 döner. `rejected` veya `revoked` kayıt varsa yeniden `pending` yapılır.
 
 ### 9.2. Erişim izinlerini listeleme
 
@@ -700,8 +1612,8 @@ Response:
         "owner_id": "1",
         "viewer_id": "2",
         "status": "pending",
-        "created_at": "2026-11-08T12:45:00.000Z",
-        "updated_at": "2026-11-08T12:45:00.000Z",
+        "created_at": "2026-12-02T12:45:00.000Z",
+        "updated_at": "2026-12-02T12:45:00.000Z",
         "accepted_at": null,
         "revoked_at": null
       }
@@ -711,11 +1623,14 @@ Response:
 }
 ```
 
-### 9.3. İsteği kabul etme veya reddetme
+- `incoming`: Kullanıcının viewer olduğu kayıtlar.
+- `outgoing`: Kullanıcının owner olduğu kayıtlar.
 
-**PUT** `/access/:id`
+### 9.3. Daveti kabul etme veya reddetme
 
-Kabul request:
+**PUT** `/me/access/:id`
+
+Request (`accept` veya `reject`):
 
 ```json
 {
@@ -723,13 +1638,7 @@ Kabul request:
 }
 ```
 
-Reddetme request:
-
-```json
-{
-  "action": "reject"
-}
-```
+Yalnızca davet edilen viewer yanıtlayabilir (aksi hâlde 403). Yalnızca `pending` durumundaki kayıt yanıtlanabilir (aksi hâlde 409).
 
 Response:
 
@@ -742,9 +1651,9 @@ Response:
     "owner_id": "1",
     "viewer_id": "2",
     "status": "accepted",
-    "created_at": "2026-11-08T12:45:00.000Z",
-    "updated_at": "2026-11-08T12:50:00.000Z",
-    "accepted_at": "2026-11-08T12:50:00.000Z",
+    "created_at": "2026-12-02T12:45:00.000Z",
+    "updated_at": "2026-12-02T12:50:00.000Z",
+    "accepted_at": "2026-12-02T12:50:00.000Z",
     "revoked_at": null
   }
 }
@@ -752,9 +1661,9 @@ Response:
 
 ### 9.4. Erişim iznini iptal etme
 
-**DELETE** `/access/:id`
+**DELETE** `/me/access/:id`
 
-Response:
+Owner veya viewer iptal edebilir. Response:
 
 ```json
 {
@@ -765,19 +1674,21 @@ Response:
     "owner_id": "1",
     "viewer_id": "2",
     "status": "revoked",
-    "created_at": "2026-11-08T12:45:00.000Z",
-    "updated_at": "2026-11-08T13:00:00.000Z",
-    "accepted_at": "2026-11-08T12:50:00.000Z",
-    "revoked_at": "2026-11-08T13:00:00.000Z"
+    "created_at": "2026-12-02T12:45:00.000Z",
+    "updated_at": "2026-12-02T13:00:00.000Z",
+    "accepted_at": "2026-12-02T12:50:00.000Z",
+    "revoked_at": "2026-12-02T13:00:00.000Z"
   }
 }
 ```
+
+İzin her veri isteğinde yeniden kontrol edilir; iptalden sonraki ilk istek 403 alır.
 
 ---
 
 ## 10. Push bildirim token işlemleri
 
-### 10.1. Bildirim tokenı kaydetme
+### 10.1. Token kaydetme
 
 **POST** `/me/push-tokens`
 
@@ -792,7 +1703,11 @@ Request:
 }
 ```
 
-Response:
+- `platform`: `android` veya `ios`.
+- `installation_id`: Uygulama kurulumunun kimliğidir, bileklik kimliği değildir. `provider` (1–32) ve `installation_id` (1–64) yalnızca boşluksuz ASCII karakter içerebilir.
+- Aynı `provider + installation_id` varsa kayıt güncellenir (hesap değişiminde yeni kullanıcıya geçer).
+
+Response – HTTP 201:
 
 ```json
 {
@@ -805,9 +1720,9 @@ Response:
     "platform": "android",
     "installation_id": "APP-INSTALLATION-001",
     "is_active": true,
-    "created_at": "2026-11-08T12:00:00.000Z",
-    "updated_at": "2026-11-08T12:00:00.000Z",
-    "last_registered_at": "2026-11-08T12:00:00.000Z",
+    "created_at": "2026-12-02T12:00:00.000Z",
+    "updated_at": "2026-12-02T12:00:00.000Z",
+    "last_registered_at": "2026-12-02T12:00:00.000Z",
     "last_used_at": null,
     "revoked_at": null
   }
@@ -827,22 +1742,36 @@ Response:
   "data": {
     "id": "30",
     "is_active": false,
-    "created_at": "2026-11-08T12:00:00.000Z",
-    "updated_at": "2026-11-08T13:00:00.000Z",
-    "last_registered_at": "2026-11-08T12:00:00.000Z",
+    "created_at": "2026-12-02T12:00:00.000Z",
+    "updated_at": "2026-12-02T13:00:00.000Z",
+    "last_registered_at": "2026-12-02T12:00:00.000Z",
     "last_used_at": null,
-    "revoked_at": "2026-11-08T13:00:00.000Z"
+    "revoked_at": "2026-12-02T13:00:00.000Z"
   }
 }
 ```
 
+Çıkış yapılırken uygulama bu ucu çağırır.
+
 ---
 
-## 11. Bildirim işlemleri
+## 11. Bildirimler
+
+### Gönderim kuralları (backend)
+- Olay `pending` olunca kullanıcının kendisine `type = countdown`, `channel = push` bildirimi kuyruğa girer.
+- Olay `escalated` olunca (`is_test = false` ise) her aktif acil kişiye `type = emergency` bildirimi kuyruğa girer:
+  - `linked_user_id` varsa `push`,
+  - yoksa `sms`.
+- Olay iptal edilince kuyruktaki (`queued`) bildirimler `cancelled` olur.
+- Bir gönderim işçisi `queued` kayıtları sağlayıcıya iletir:
+  - Başarılı olursa `status = sent`, `sent_at` ve `provider_message_id` doldurulur, kullanılan push token'ın `last_used_at` alanı güncellenir.
+  - Başarısız olursa `status = failed`.
+  - `sent`, teslim veya okunma kanıtı değildir.
+- Aynı olay + alıcı + tür için ikinci bildirim oluşturulmaz.
 
 ### 11.1. Bildirimleri listeleme
 
-**GET** `/users/me/notifications?page=1&limit=20`
+**GET** `/me/notifications?page=1&limit=20`
 
 Response:
 
@@ -862,7 +1791,7 @@ Response:
         "type": "emergency",
         "channel": "push",
         "status": "sent",
-        "sent_at": "2026-11-08T12:31:00.000Z",
+        "sent_at": "2026-12-02T12:31:00.000Z",
         "read_at": null,
         "provider_message_id": "FCM-MESSAGE-001"
       }
@@ -877,11 +1806,11 @@ Response:
 }
 ```
 
-**Not:** `notifications` tablosunda `created_at` ve `updated_at` alanları bulunmamaktadır. Bu nedenle cevapta da bulunmayacaktır.
+`notifications` tablosunda `created_at` ve `updated_at` yoktur; cevapta da bulunmaz.
 
-### 11.2. Bildirimi okundu olarak işaretleme
+### 11.2. Okundu olarak işaretleme
 
-**PUT** `/notifications/:id/read`
+**PUT** `/me/notifications/:id/read`
 
 Request:
 
@@ -897,78 +1826,486 @@ Response:
   "message": "Bildirim okundu olarak işaretlendi.",
   "data": {
     "id": "100",
-    "read_at": "2026-11-08T12:35:00.000Z"
+    "read_at": "2026-12-02T12:35:00.000Z"
   }
 }
 ```
 
+Tekrar çağrılırsa ilk `read_at` korunur.
+
 ---
 
-## 12. HTTP durum kodları
+## 12. HTTP durum kodları ve hata kodları
 
-| Kod | Açıklama |
-|---|---|
-| 200 | İşlem başarılı |
-| 201 | Yeni kayıt oluşturuldu |
-| 400 | Hatalı istek |
-| 401 | Kimlik doğrulama gerekli |
-| 403 | Erişim izni yok |
-| 404 | Kayıt bulunamadı |
-| 409 | Mükerrer kayıt veya çakışma |
-| 422 | Veri doğrulama hatası |
-| 500 | Sunucu hatası |
+| HTTP | `error.code` | Açıklama |
+|---|---|---|
+| 200 | — | İşlem başarılı (tekrar gönderim dahil) |
+| 201 | — | Yeni kayıt oluşturuldu |
+| 400 | `BAD_REQUEST` | Hatalı istek (geçersiz JSON, geçersiz sorgu parametresi) |
+| 401 | `UNAUTHORIZED` | Token yok, geçersiz veya süresi dolmuş |
+| 403 | `FORBIDDEN` | Erişim izni yok |
+| 404 | `NOT_FOUND` | Kayıt bulunamadı veya kullanıcıya ait değil |
+| 413 | `PAYLOAD_TOO_LARGE` | Yüklenen dosya (14.6) veya JSON gövdesi (100 KB) izin verilen boyutu aşıyor |
+| 409 | `CONFLICT` | Mükerrer kayıt, durum çakışması veya eşzamanlı işlem çakışması (tekrar denenebilir) |
+| 422 | `VALIDATION_ERROR` | Alan doğrulama hatası (`details` alan listesini içerir) |
+| 500 | `INTERNAL_SERVER_ERROR` | Sunucu hatası |
 
-### Örnek hata cevabı
+### Örnek doğrulama hatası
 
 ```json
 {
   "success": false,
-  "message": "Bu veriye erişim izniniz bulunmuyor.",
+  "message": "Sensör verisi doğrulanamadı.",
   "error": {
-    "code": "FORBIDDEN",
-    "details": null
+    "code": "VALIDATION_ERROR",
+    "details": [
+      { "index": 0, "field": "heart_rate_bpm", "reason": "-1 kabul edilmez; geçersiz değer için null ve heart_rate_valid=false gönderin." }
+    ]
   }
 }
 ```
 
 ---
 
-## 13. Tarih alanları için ortak kurallar
+## 13. Zaman kuralları
 
-| Alan | Anlamı | Yönetimi |
+| Alan | Anlamı | Kim belirler |
 |---|---|---|
-| `created_at` | Kayıt oluşturulma zamanı | Backend / veritabanı |
-| `updated_at` | Son güncellenme zamanı | Backend / veritabanı |
-| `measured_at` | Ölçümün gerçekleştiği zaman | ESP32 gönderir |
-| `received_at` | Ölçümün sunucuya ulaştığı zaman | Backend |
-| `last_seen_at` | Cihazın son bağlantı zamanı | Backend |
-| `detected_at` | Olayın algılandığı zaman | Backend veya güvenilir cihaz olayı |
-| `deadline_at` | Geri sayımın bitiş zamanı | Backend |
-| `resolved_at` | Olayın sonuçlandırıldığı zaman | Backend |
-| `accepted_at` | Erişim izninin kabul edildiği zaman | Backend |
-| `revoked_at` | Erişim izninin iptal edildiği zaman | Backend |
-| `last_registered_at` | Push tokenının son kayıt zamanı | Backend |
-| `last_used_at` | Push tokenının son kullanım zamanı | Backend |
-| `sent_at` | Bildirimin gönderilme zamanı | Backend |
-| `read_at` | Bildirimin okunma zamanı | Backend |
+| `measured_at` | Telefonun BLE paketini aldığı an | Telefon |
+| `received_at` | Ölçümün sunucuya ulaştığı an | Backend |
+| `detected_at` | Telefon olaylarında BLE olayının alındığı an; sunucu olaylarında ölçümün `measured_at`'i | Telefon / backend |
+| `deadline_at` | Geri sayımın bitişi = sunucu kabul anı + `countdown_seconds` | Backend |
+| `created_at`, `updated_at` | Kayıt zamanları | Backend / veritabanı |
+| `last_seen_at` | Cihazdan gelen en yeni verinin `measured_at`'i veya heartbeat anı | Backend |
+| `resolved_at`, `accepted_at`, `revoked_at`, `last_registered_at`, `last_used_at`, `sent_at`, `read_at` | İlgili işlem anı | Backend |
 
-**Önemli:** Request JSON içerisinde `created_at`, `updated_at` veya backend tarafından yönetilen diğer zaman alanları istemciden kabul edilmemelidir. Bu değerleri sunucu üretmelidir. İstisna olarak ESP32'nin ölçüm zamanı `measured_at` cihazdan gelir.
+**Cihaz saati:** ESP32'de gerçek zaman saati yoktur ve BLE paketi zaman damgası taşımaz. Bu yüzden tüm ölçüm ve olay zamanlarını telefon, paketi aldığı anda kendi UTC saatiyle damgalar. Tamponlanmış veride damga, paketin gönderildiği an değil **alındığı an** olmalıdır.
+
+**Saat farkı kuralları (backend)**
+
+| Durum | Davranış |
+|---|---|
+| `measured_at` / `detected_at`, sunucu saatinden **5 dakikadan fazla ileride** | 422 (telefon saati hatalı) |
+| `measured_at`, **7 günden eski** | 422 (tampon süresi aşıldı) |
+| `measured_at`, 10 dakikadan eski (ama 7 günden yeni) | Kaydedilir, olay üretmez (7.2) |
+| Diğer | Normal işlenir |
+
+Request gövdesinde `created_at`, `updated_at`, `received_at` veya yukarıdaki backend alanları gönderilirse yok sayılır.
 
 ---
 
-## 14. Backend geliştirme sırası
+## 14. Profil yönetimi
 
-| Öncelik | İşlem |
+Profil, bilekliği takan ve ölçümleri izlenen kişidir (ör. "Annem", "Babam"). Bir hesap (`role = monitored`) birden fazla kişiyi profil olarak yönetebilir.
+
+**Kurallar**
+- Hesap başına en fazla **5 aktif profil** olabilir. Sınır backend'de, eşzamanlı isteklerde de aşılamayacak şekilde uygulanır. 6. profil 409 alır.
+- Profil silme **yumuşaktır**: kayıt veritabanında kalır, yalnızca listelerden ve uçlardan kaybolur. İleride profile bağlanacak ölçüm ve olay kayıtları bu yüzden hiçbir zaman silinmez. Silinen profil sınırdan düşer.
+- Profil fotoğrafı kişisel veridir: profil silinince fotoğraf dosyası da silinir.
+- `photo_url` sunucu tarafından üretilir; istemci gönderemez.
+- **Aktif profil** (uygulamada o an seçili kişi) sunucuda tutulmaz; mobil uygulama seçili `profile_id`'yi kendisi saklar ve profile bağlı isteklerde yolda gönderir. Liste sırası sabittir (oluşturulma sırası), bu yüzden uygulama varsayılan olarak ilk profili seçebilir. Seçili profil silinmişse istekler 404 döner; uygulama listeyi yenileyip başka profil seçmelidir.
+- Takip eden (`follower`) hesapların profil bazlı erişimi, profil bazlı ölçüm sorgularıyla birlikte eklenecektir. Şimdilik `/profiles` uçları yalnızca profil sahibine açıktır.
+
+**Profil nesnesi**
+
+| Alan | Açıklama |
 |---|---|
-| 1 | Kullanıcı kayıt ve giriş |
-| 2 | JWT doğrulama |
-| 3 | Cihaz ekleme ve doğrulama |
-| 4 | ESP32 sensör verisi gönderme |
-| 5 | Son sensör verisini getirme |
-| 6 | Sağlık özeti ve ölçüm geçmişi |
-| 7 | Eşik değerleri |
-| 8 | Acil durum ve geri sayım |
-| 9 | Acil kişiler ve erişim izinleri |
-| 10 | Push bildirimleri |
+| `id` | Profil kimliği |
+| `user_id` | Profili oluşturan kullanıcı |
+| `first_name` | Ad (1–100 karakter) |
+| `last_name` | Soyad (1–100 karakter) |
+| `description` | İsteğe bağlı açıklama (en fazla 500 karakter) veya `null` |
+| `photo_url` | Fotoğraf varsa `/api/v1/profiles/{id}/photo?v=...`, yoksa `null`. Bearer token ile okunur |
+| `created_at`, `updated_at` | Oluşturulma / güncellenme zamanı |
 
-**Son not:** Bu dokümandaki örnekler önerilen API sözleşmesidir. Endpoint adları ve iş kuralları backend geliştiricisiyle birlikte kesinleştirilmelidir. Veritabanında olmayan bir alan, mevcut tabloya aitmiş gibi API cevabına eklenmemelidir.
+### 14.1. Profil oluşturma
+
+**POST** `/profiles`
+
+Request:
+
+```json
+{
+  "first_name": "Ayşe",
+  "last_name": "Kılınç",
+  "description": "Annem"
+}
+```
+
+`description` opsiyoneldir; boş metin `null` kaydedilir. Ad ve soyadın başındaki/sonundaki boşluklar kırpılır.
+
+Response – HTTP 201:
+
+```json
+{
+  "success": true,
+  "message": "Profil oluşturuldu.",
+  "data": {
+    "profile": {
+      "id": "12",
+      "user_id": "1",
+      "first_name": "Ayşe",
+      "last_name": "Kılınç",
+      "description": "Annem",
+      "photo_url": null,
+      "created_at": "2026-12-03T10:00:00.000Z",
+      "updated_at": "2026-12-03T10:00:00.000Z"
+    }
+  }
+}
+```
+
+Profil sınırı dolmuşsa – HTTP 409:
+
+```json
+{
+  "success": false,
+  "message": "Bir hesapta en fazla 5 profil olabilir.",
+  "error": {
+    "code": "CONFLICT",
+    "details": [
+      { "field": "profiles", "reason": "Profil sınırına ulaşıldı.", "max": 5 }
+    ]
+  }
+}
+```
+
+### 14.2. Profilleri listeleme
+
+**GET** `/profiles`
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Profiller getirildi.",
+  "data": {
+    "profiles": [
+      {
+        "id": "12",
+        "user_id": "1",
+        "first_name": "Ayşe",
+        "last_name": "Kılınç",
+        "description": "Annem",
+        "photo_url": "/api/v1/profiles/12/photo?v=1796292300000",
+        "created_at": "2026-12-03T10:00:00.000Z",
+        "updated_at": "2026-12-03T10:05:00.000Z"
+      }
+    ],
+    "max_profiles": 5,
+    "remaining_slots": 4
+  }
+}
+```
+
+Yalnızca silinmemiş profiller, oluşturulma sırasıyla döner.
+
+### 14.3. Profil detayı
+
+**GET** `/profiles/{profile_id}`
+
+Response: `data.profile` (14.1 ile aynı yapı). Profil başka hesaba aitse veya silinmişse 404; `profile_id` sayı değilse 400.
+
+### 14.4. Profil güncelleme
+
+**PUT** `/profiles/{profile_id}`
+
+**Tam değiştirme:** `first_name`, `last_name` ve `description` anahtarlarının üçü de gönderilmelidir (`description` `null` olabilir). Eksik anahtar 422 döner; böylece gönderilmeyen alan yanlışlıkla silinmez.
+
+Request:
+
+```json
+{
+  "first_name": "Ayşe",
+  "last_name": "Kılınç",
+  "description": null
+}
+```
+
+Response: `data.profile`. Fotoğraf bu uçla değişmez (14.6).
+
+### 14.5. Profil silme
+
+**DELETE** `/profiles/{profile_id}`
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Profil silindi.",
+  "data": {
+    "id": "12",
+    "deleted_at": "2026-12-03T11:00:00.000Z"
+  }
+}
+```
+
+- Kayıt silinmez, gizlenir (yumuşak silme). Silinen profil geri getirilemez; aynı kişi için yeni profil açılabilir.
+- Fotoğraf dosyası silinir.
+- Silinen profil için tüm `/profiles/{profile_id}...` istekleri 404 döner.
+
+### 14.6. Profil fotoğrafı
+
+**PUT** `/profiles/{profile_id}/photo` — yükleme veya değiştirme
+
+- `Content-Type: multipart/form-data`, tek dosya, alan adı **`photo`**. Başka alan veya ikinci dosya 422.
+- Yalnızca **JPEG, PNG, WebP**. Tür, dosya adına veya bildirilen MIME türüne değil **dosya içeriğine** bakılarak belirlenir; uymayan dosya 422.
+- En fazla **2 MB** (`PROFILE_PHOTO_MAX_BYTES`); aşarsa **413** `PAYLOAD_TOO_LARGE`.
+- Yeni fotoğraf yüklenince eskisi diskten silinir. Response: `data.profile` (yeni `photo_url` ile).
+
+Flutter örneği:
+
+```text
+final req = http.MultipartRequest('PUT', Uri.parse('$base/profiles/$id/photo'))
+  ..headers['Authorization'] = 'Bearer $token'
+  ..files.add(await http.MultipartFile.fromPath('photo', file.path));
+```
+
+**GET** `/profiles/{profile_id}/photo` — fotoğrafın kendisi
+
+- JSON değil, görsel döner (`Content-Type: image/jpeg | image/png | image/webp`).
+- `Authorization: Bearer` zorunludur; fotoğraflar herkese açık bir adresten sunulmaz. Flutter'da `Image.network(url, headers: {'Authorization': 'Bearer $token'})`.
+- `Cache-Control: private, max-age=300`. `photo_url` içindeki `?v=` değeri fotoğraf değişince değişir; önbellek kendiliğinden yenilenir.
+- Kısmi indirme (`Range`) ve koşullu istekler (`If-Match`, `If-None-Match` vb.) desteklenmez; her zaman dosyanın tamamı 200 ile döner.
+- Güvenlik başlıkları: `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`.
+- Fotoğraf yoksa 404.
+- Yükleme isteğinde profil kimliği ve sahiplik, dosya okunmadan önce kontrol edilir (geçersiz kimlik 400, başkasının profili 404).
+
+**DELETE** `/profiles/{profile_id}/photo` — fotoğrafı kaldırma
+
+Response: `data.profile` (`photo_url: null`). Dosya diskten silinir.
+
+---
+
+## 15. Bileklik–profil eşleştirme
+
+Bileklik (cihaz) hesaba aittir; profile **atanır**. Ölçüm ve olaylar, bilekliğin o an atandığı profile kaydedilir.
+
+**Kurallar** (veritabanında da benzersizlik ve yabancı anahtar kısıtlarıyla korunur)
+- Bir hesabın birden fazla bilekliği olabilir.
+- Bir bileklik aynı anda **en fazla bir** profile atanır.
+- Bir profilin aynı anda **en fazla bir** bilekliği olur.
+- Bileklik yalnızca aynı hesabın, silinmemiş bir profiline atanabilir. Başka hesaba kayıtlı bileklik atanamaz (404 veya 409).
+- Ölçüm kaydedilirken bilekliğin o anki `profile_id`'si ölçüme yazılır ve **sonradan değişmez**. Bileklik başka profile aktarılsa da eski ölçümler eski profilde kalır. Atanmamış bileklikten gelen ölçümün `profile_id`'si `null`'dır.
+- Bileklik pasifleştirilince (3.6) veya profil silinince (14.5) atama otomatik kapanır.
+- Her atama değişikliği geçmişe yazılır (`device_assignments`: hangi bileklik, hangi profil, hangi aralık, neden kapandı).
+
+### 15.1. Bilekliği profile atama
+
+**POST** `/profiles/{profile_id}/devices`
+
+İki biçim kabul edilir:
+
+```json
+{
+  "device_id": "5"
+}
+```
+
+```json
+{
+  "device_code": "GB-24A160B3C4D5",
+  "name": "Ülgen Akıllı Bileklik",
+  "firmware_version": "1.0.0"
+}
+```
+
+İkinci biçimde bileklik henüz kayıtlı değilse kaydedilir (3.4 ile aynı kurallar), sonra atanır. BLE taramasından sonra tek istekte "kaydet ve eşleştir" için kullanılır.
+
+Response – HTTP 201 (yeni atama) veya 200 (zaten bu profile atanmış):
+
+```json
+{
+  "success": true,
+  "message": "Bileklik profile atandı.",
+  "data": {
+    "device": {
+      "id": "5",
+      "user_id": "1",
+      "device_code": "GB-24A160B3C4D5",
+      "name": "Ülgen Akıllı Bileklik",
+      "profile_id": "12",
+      "paired_at": "2026-12-03T10:10:00.000Z",
+      "battery_level": null,
+      "firmware_version": "1.0.0",
+      "active_activity_code": null,
+      "applied_config_version": null,
+      "last_seen_at": null,
+      "is_connected": false,
+      "is_active": true,
+      "created_at": "2026-12-03T10:00:00.000Z",
+      "updated_at": "2026-12-03T10:10:00.000Z"
+    }
+  }
+}
+```
+
+| Durum | HTTP |
+|---|---|
+| Profil veya bileklik bu hesaba ait değil, silinmiş veya pasif | 404 |
+| `device_code` başka hesaba kayıtlı | 409 |
+| Bileklik başka bir profile atanmış (aktarım için 15.3) | 409 |
+| Profilin zaten bir bilekliği var | 409 |
+
+### 15.2. Bilekliği profilden ayırma
+
+**DELETE** `/profiles/{profile_id}/devices/{device_id}`
+
+Bileklik kayıtlı ve aktif kalır, yalnızca profilden ayrılır. Response: `data.device` (`profile_id: null`). Bileklik bu profile atanmış değilse 404.
+
+### 15.3. Aynı hesapta başka profile aktarma
+
+**PUT** `/devices/{device_id}/transfer`
+
+```json
+{
+  "action": "move",
+  "target_profile_id": "13"
+}
+```
+
+`action` verilmezse `move` kabul edilir. Response: `data.status` (`moved` veya zaten oradaysa `unchanged`) ve `data.device`.
+
+- Hedef profil aynı hesaba ait, silinmemiş ve bilekliksiz olmalıdır (aksi hâlde 404 / 409).
+- Bileklik atanmamışsa bu işlem doğrudan atama yapar.
+- Aktarımdan önceki ölçümler eski profilde kalır; sonrakiler yeni profile yazılır.
+
+### 15.4. Başka hesaba sahiplik devri
+
+Bileklik başka bir hesaba (ör. bileklik satıldı veya bir yakına verildi) iki adımda devredilir. Doğrulama üç şarta dayanır: gönderenin şifresi, tek kullanımlık kod ve alıcının e-posta adresi.
+
+**1. Gönderen başlatır** — **PUT** `/devices/{device_id}/transfer`
+
+```json
+{
+  "action": "initiate",
+  "to_email": "alici@example.com",
+  "password": "StrongPassword123"
+}
+```
+
+Response – HTTP 201:
+
+```json
+{
+  "success": true,
+  "message": "Devir başlatıldı. Kodu ve bileklik kimliğini alıcıya iletin.",
+  "data": {
+    "created": true,
+    "transfer": {
+      "id": "7",
+      "device_id": "5",
+      "to_email": "alici@example.com",
+      "status": "pending",
+      "expires_at": "2026-12-04T10:00:00.000Z",
+      "created_at": "2026-12-03T10:00:00.000Z"
+    },
+    "transfer_code": "K7MPQ-X3RTA"
+  }
+}
+```
+
+- Şifre yanlışsa 403. Kendi e-postanıza devir 422.
+- `transfer_code` **yalnızca bu yanıtta** görünür (sunucuda hash olarak saklanır), 24 saat geçerlidir (`DEVICE_TRANSFER_TTL_HOURS`). Gönderen kodu ve `device_id`'yi alıcıya kendisi iletir.
+- `to_email` adresinin kayıtlı bir hesap olup olmadığı söylenmez.
+- Aynı bileklik için yeni bir devir başlatmak öncekini iptal eder. Bileklik pasifleştirilirse veya gönderen şifresini sıfırlarsa bekleyen devir de iptal olur.
+
+**2. Alıcı kabul eder** — **PUT** `/devices/{device_id}/transfer` (alıcının oturumuyla)
+
+```json
+{
+  "action": "accept",
+  "transfer_code": "K7MPQ-X3RTA",
+  "target_profile_id": "21"
+}
+```
+
+- Yalnızca `to_email` adresine sahip, `monitored` rolündeki hesap kabul edebilir. Kod büyük/küçük harf ve tire duyarsızdır.
+- `target_profile_id` opsiyoneldir; verilirse bileklik alıcının bu profiline atanır.
+- Bu bileklik için hesabınıza ait bekleyen devir yoksa (veya başka bir e-postaya aitse): 404. Başka hesapların denemeleri devrin varlığını ifşa etmez ve deneme hakkını tüketmez.
+- Yanlış kod veya süresi dolmuş kod: 400. Hedef alıcının **5 hatalı denemesinde** devir kalıcı olarak düşer; gönderenin yeniden başlatması gerekir.
+- Response: `data.status = "ownership_transferred"` ve `data.device` (yeni sahibin cihaz kaydı).
+
+**Devirde veriye ne olur:**
+- Her sahiplik dönemi ayrı bir cihaz kaydıdır. Gönderenin kaydı kapatılır (artık listelerde görünmez, ona veri gönderilemez); alıcı için **aynı `device_code` ile yeni bir kayıt ve yeni bir `device_id`** oluşturulur.
+- Devirden önceki ölçüm ve olaylar gönderende (eski kayıt ve eski profilde) kalır. Alıcı bunları hiçbir uçtan göremez; gönderen kendi geçmişini görmeye devam eder.
+- Alıcı uygulaması devirden sonra yeni `device_id`'yi kullanmalıdır.
+
+**Gönderen iptal eder** — **PUT** `/devices/{device_id}/transfer` ile `{"action": "cancel"}`. Süresi geçmemiş bekleyen devir yoksa 404.
+
+---
+
+## Ek A. Uygulama durumu ve veritabanı sürümü
+
+Backend v1.7 bu sözleşmeyi uygular (`npm test`: 20/20). Gereken veritabanı: **v2 şeması + `003` … `007`.** En kolay yol: `bash database/setup_local.sh` (durumu algılar, yedek alır, eksik geçişleri uygular).
+
+| Veritabanı durumu | Uygulanacak dosyalar (sırayla, birer kez) |
+|---|---|
+| Boş veritabanı | `database/schema.sql` → `migrations/003_…` → `004_…` → `005_…` → `006_…` → `007_…` |
+| v1 veritabanı | `database/preflight.sql` (kontrol) → `migrations/002_…` → `003_…` … `007_…` |
+| v2 veritabanı (002 uygulanmış) | `003_…` … `007_…` |
+| 003 veya sonrası uygulanmış | Eksik olanlar sırayla (`schema_migrations` tablosuna göre) |
+
+`004`'ten itibaren uygulanan her geçiş `schema_migrations` tablosuna kaydedilir; `setup_local.sh` bu tabloya bakarak yalnızca eksik olanları uygular.
+
+**v2 şeması (veritabanı ekibi, `002`):**
+- `thresholds`: uyarı/kritik alanları (`hr_*_bpm`, `spo2_*_percent`, `gsr_*_delta_pct`) ve `config_version` eklendi. `is_enabled = 1` olabilmesi için 8 alanın da dolu olması gerekir. Eski `min/max_*`, `fall_impact_threshold_g` ve `stress_threshold` sütunları korunur ama API'de kullanılmaz.
+- `fall_thresholds` tablosu: `(user_id, activity_code)` anahtarlı, m/s² birimli.
+- `measurements`: `activity_code`, `config_version`, `gsr_change_pct`, `gsr_baseline_valid`, `fall_candidate`, `severity_level` ve ivme alanları (`accel_*_mps2`) eklendi.
+  - Geçersiz bayrakla dolu değer ve `heart_rate_bpm <= 0` veritabanı tarafından reddedilir.
+  - `movement`, `wear_detected`, `gsr_raw`, `stress_index`, `stress_valid` eski alanlar olarak kalır. API bunları yazmaz; `movement` varsayılanı `unknown`'dır.
+  - `gsr_valid` API'de yoktur. Backend, `gsr_change_pct` doluysa `gsr_valid = true` yazar (v2 CHECK kuralı bunu gerektirir).
+  - İvme alanları BLE telemetrisinde olmadığı için API'de kullanılmaz ve `null` kalır.
+- `events`: `manual_sos` türü eklendi. Birleşik yabancı anahtarlar, olay sahibinin cihaz sahibiyle, olayın cihazının da bağlı ölçümün cihazıyla aynı olmasını garanti eder.
+
+**v2.1 ek geçişi (backend, `003`):**
+- `devices`:
+  - eklendi: `active_activity_code`, `applied_config_version`
+  - `is_active` artık "kayıt kullanımda" anlamındadır. Geçiş, mevcut tüm cihazları `TRUE` yapar (v1'de pasifleştirme işlemi yoktu).
+- `events`:
+  - eklendi: `activity_code`, `is_test`
+  - `countdown_seconds >= 0` (`manual_sos` için 0)
+  - `(user_id, event_type, status)` indeksi
+- `config_version`: kullanıcı başına tek sayaç olarak `thresholds.config_version` kullanılır. Düşme eşiği güncellendiğinde yeni değer ilgili `fall_thresholds` satırına da yazılır.
+- v1'den taşınan kullanıcıların boş (NULL) v2 eşikleri sessizce doldurulmaz. Bu kullanıcılarda `GET /me/device-config/...` 409 döner; önce `PUT /me/thresholds` gerekir. Eksik düşme eşiği satırları ilk erişimde varsayılanlarla oluşturulur.
+
+**v1.3 hesap ve oturum (`004`):**
+- `users`: `role` (`monitored` / `follower`, mevcut hesaplar `monitored`), `email_verified_at`, `password_changed_at`, `token_version`.
+- `refresh_tokens`: oturum aileleri, rotasyon ve iptal nedeni. Ham token saklanmaz.
+- `auth_tokens`: tek kullanımlık e-posta doğrulama ve şifre sıfırlama kodları. Ham kod saklanmaz.
+- `schema_migrations`: uygulanan geçişlerin kaydı.
+
+**v1.4 profiller (`005`):**
+- `profiles`: `first_name`, `last_name`, `description`, fotoğraf bilgisi (`photo_key`, `photo_content_type`, `photo_updated_at`), `deleted_at` (yumuşak silme).
+- `photo_url` sütun değildir; fotoğraf bilgisinden üretilir. Dosyalar `UPLOAD_DIR/profile-photos/` altında, sunucunun ürettiği rastgele adla saklanır ve statik olarak sunulmaz.
+- Sahipsiz fotoğraf dosyaları (yarıda kalan yükleme, sunucu çökmesi, silinemeyen eski dosya) saatlik bir görevle silinir (`PHOTO_CLEANUP_INTERVAL_MS`, `ENABLE_PHOTO_CLEANUP`). 1 saatten yeni dosyalara dokunulmaz.
+- `UNIQUE (id, user_id)`: sonraki adımlarda cihaz/ölçüm/olay kayıtlarının "profil bu kullanıcıya ait" kuralını veritabanında da güvenceye almak için.
+
+**v1.5 bileklik–profil (`006`):**
+- `devices`: `profile_id` (+ `paired_at`), `retired_at`. `UNIQUE(profile_id)` ve `(profile_id, user_id) → profiles(id, user_id)` yabancı anahtarı: bir profilde tek bileklik, yalnızca aynı hesabın profili.
+- **Sahiplik dönemi modeli:** v2'deki `fk_events_device_owner` kısıtı (`ON UPDATE RESTRICT`) olayı olan bir cihaz kaydının sahibinin değiştirilmesine izin vermez; değiştirilseydi de eski sahibin olayları yeni sahibe geçerdi. Bu yüzden başka hesaba devirde eski kayıt `retired_at` ile kapatılır, yeni sahip için yeni kayıt açılır. Bunun için eski `uq_devices_code` kaldırıldı; `device_code` artık yalnızca kapatılmamış kayıtlar arasında benzersiz (`uq_devices_active_code`).
+- `device_assignments`: atama geçmişi (aynı anda bir bileklik ve bir profil için en fazla bir açık atama).
+- `device_transfers`: hesaplar arası devir (kod hash'i, deneme sayısı, süre, sonuç).
+- `measurements.profile_id`: ölçümün kaydedildiği andaki profil.
+
+**v1.7 genişletilmiş ölçüm modeli (`007`):**
+- `measurements`: `fall_detected` (`BOOLEAN NULL`) ve `impact_g` (`DECIMAL(10,4) NULL`) eklendi; `movement` sütunu `NULL DEFAULT NULL` yapıldı (gönderilmeyen hareket için yapay `'unknown'` uydurulmaz).
+- Mevcut `gsr_raw`, `gsr_valid`, `stress_index`, `stress_valid`, `movement`, `wear_detected` alanları opsiyonel olarak yazılabilir ve ölçüm okuma uçlarında döndürülür.
+- Yinelenen sütun açılmadı: `/measurements/batch` içindeki `heart_rate`, `spo2`, `gsr_change`, `fall_candidate`, `level` alanları doğrudan `heart_rate_bpm`, `spo2_percent`, `gsr_change_pct`, `fall_candidate`, `severity_level` sütunlarına eşlenir.
+
+**Henüz yapılmayanlar**
+
+| İş | Kapsam |
+|---|---|
+| Bildirim gönderimi | FCM (push) ve SMS sağlayıcı işçisi; `sent_at`, `provider_message_id`, `last_used_at`. Bildirimler şu an yalnızca `queued` olarak kaydedilir. |
+| E-posta gönderimi | SMTP veya e-posta sağlayıcısı. Şu an geliştirme ortamında e-postalar sunucu günlüğüne yazılır. |
+| İstek sınırlama | `/auth/login`, `/auth/forgot-password`, `/auth/verify-email/resend` ve `PUT /devices/{device_id}/transfer` (`initiate`/`accept`) için IP/hesap bazlı hız sınırı. |
+
+**Firmware tarafında önerilen işler** (backend'i bloke etmez)
+1. Tekil cihaz kimliği yayınla (3.4).
+2. Ayar karakteristiği için BLE bonding/şifreleme (2.5).
+3. "Ölçüm yetersiz" için ayrı `level` kodu (şu an `0` ile karışıyor).
+
+**Son not:** Veritabanında olmayan bir alan, migration uygulanmadan mevcut tabloya aitmiş gibi API cevabına eklenmemelidir.

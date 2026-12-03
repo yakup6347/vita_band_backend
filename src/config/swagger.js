@@ -1,999 +1,200 @@
-import { env } from './env.js';
+// OpenAPI 3.0 tanımı. Ayrıntılı alan kuralları ve örnekler için endpoint.md (v1.7) esas alınır.
+import { ACTIVITY_CODES } from '../constants/index.js';
 
-const errorResponseRef = {
-  description: 'Hata cevabı',
-  content: {
-    'application/json': {
-      schema: { $ref: '#/components/schemas/ErrorResponse' },
-    },
-  },
-};
-
-const jsonContent = (schema, example) => ({
-  'application/json': {
-    schema,
-    ...(example !== undefined ? { example } : {}),
-  },
-});
-
-const successSchema = (dataSchema) => ({
-  type: 'object',
-  properties: {
-    success: { type: 'boolean', example: true },
-    message: { type: 'string' },
-    data: dataSchema,
-  },
-});
-
-const idParam = (name = 'id', description = 'Kayıt kimliği') => ({
+const bearer = [{ bearerAuth: [] }];
+const ok = (description) => ({ description, content: { 'application/json': { schema: { $ref: '#/components/schemas/SuccessResponse' } } } });
+const err = { description: 'Hata cevabı', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } };
+const pathParam = (name, description, example = '1', extra = {}) => ({
   name,
   in: 'path',
   required: true,
   description,
-  schema: { type: 'string', example: '1' },
+  schema: { type: 'string', example, ...extra },
 });
+const query = (name, schema, description) => ({ name, in: 'query', required: false, schema, description });
+const pagination = [query('page', { type: 'integer', minimum: 1, default: 1 }), query('limit', { type: 'integer', minimum: 1, maximum: 100, default: 20 })];
+const activityParam = pathParam('activityCode', 'Aktivite kodu', 'slow_walk', { enum: ACTIVITY_CODES });
 
-const paginationParams = [
-  {
-    name: 'page',
-    in: 'query',
-    required: false,
-    schema: { type: 'integer', minimum: 1, default: 1 },
-  },
-  {
-    name: 'limit',
-    in: 'query',
-    required: false,
-    schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
-  },
+const measurementItemExample = {
+  sample_id: '6f1c2a7e-2b9d-4c51-9b7e-0f3a1d2c4b5e',
+  measured_at: '2026-12-02T12:30:15.250Z',
+  activity_code: 'slow_walk',
+  config_version: 3,
+  heart_rate_bpm: 78,
+  heart_rate_valid: true,
+  spo2_percent: 98,
+  spo2_valid: true,
+  gsr_change_pct: 12,
+  gsr_baseline_valid: true,
+  fall_candidate: false,
+  severity_level: 0,
+};
+
+// [method, path, tag, summary, { params, body, status, auth }]
+const ENDPOINTS = [
+  ['get', '/health', 'Sistem', 'Servis sağlık kontrolü', { auth: false }],
+  ['post', '/auth/register', 'Kimlik', 'Kullanıcı kaydı (role: monitored | follower)', { auth: false, status: 201, body: { full_name: 'Meryem Kılınç', email: 'meryem@example.com', password: 'StrongPassword123', role: 'monitored' } }],
+  ['post', '/auth/login', 'Kimlik', 'Giriş: erişim + refresh token, rol bilgisi', { auth: false, body: { email: 'meryem@example.com', password: 'StrongPassword123' } }],
+  ['post', '/auth/refresh', 'Kimlik', 'Oturumu yenile (refresh token rotasyonu)', { auth: false, body: { refresh_token: 'REFRESH_TOKEN' } }],
+  ['post', '/auth/logout', 'Kimlik', 'Oturumu (veya tüm oturumları) sonlandır', { auth: false, body: { refresh_token: 'REFRESH_TOKEN', all_sessions: false } }],
+  ['post', '/auth/verify-email', 'Kimlik', 'E-posta doğrulama kodunu onayla', { auth: false, body: { token: 'EPOSTADAKI_KOD' } }],
+  ['post', '/auth/verify-email/resend', 'Kimlik', 'Doğrulama e-postasını yeniden gönder', { auth: false, body: { email: 'meryem@example.com' } }],
+  ['post', '/auth/forgot-password', 'Kimlik', 'Şifre sıfırlama e-postası iste', { auth: false, body: { email: 'meryem@example.com' } }],
+  ['post', '/auth/reset-password', 'Kimlik', 'Kod ile yeni şifre belirle (tüm oturumlar kapanır)', { auth: false, body: { token: 'EPOSTADAKI_KOD', new_password: 'YeniSifre456' } }],
+  ['get', '/me', 'Kimlik', 'Oturumdaki kullanıcı (rol dahil)'],
+  ['get', '/users/me', 'Kimlik', 'GET /me ile aynı (geriye dönük uyumluluk)'],
+
+  ['get', '/me/devices', 'Cihaz', 'Cihazları listele', { params: [query('include_inactive', { type: 'boolean' }, 'Pasif cihazlar da listelensin')] }],
+  ['post', '/me/devices', 'Cihaz', 'Cihaz ekle (aynı kullanıcının pasif cihazı yeniden aktifleşir)', { status: 201, body: { device_code: 'GB-24A160B3C4D5', name: 'Ülgen Akıllı Bileklik', firmware_version: '1.0.0' } }],
+  ['delete', '/me/devices/{deviceId}', 'Cihaz', 'Cihazı pasifleştir', { params: [pathParam('deviceId', 'Cihaz kimliği')] }],
+  ['post', '/me/devices/{deviceId}/heartbeat', 'Cihaz', 'Cihaz durumu (telefon gönderir)', { params: [pathParam('deviceId', 'Cihaz kimliği')], body: { firmware_version: '1.0.0', battery_level: null, active_activity_code: 'slow_walk', applied_config_version: 3 } }],
+  ['post', '/me/devices/{deviceId}/measurements', 'Ölçüm', 'Ölçüm gönder (1-60 öğe, idempotent, v1.2)', { params: [pathParam('deviceId', 'Cihaz kimliği')], body: { measurements: [measurementItemExample] } }],
+  ['post', '/measurements/batch', 'Ölçüm', 'Profil + bileklik toplu ölçüm gönderimi (1-100 öğe, kısmi başarı)', {
+    body: {
+      profile_id: '12',
+      device_id: '5',
+      measurements: [
+        {
+          sample_id: 'unique-id-001',
+          measured_at: '2026-12-03T00:30:00.000Z',
+          heart_rate: 78,
+          spo2: 98,
+          gsr_change: 12,
+          fall_candidate: 0,
+          level: 1,
+        },
+      ],
+    },
+  }],
+  ['post', '/me/devices/{deviceId}/events', 'Olay', 'Telefondan olay oluştur (fall, manual_sos)', { status: 201, params: [pathParam('deviceId', 'Cihaz kimliği')], body: { event_key: 'c3a1e2d4-7b8f-4e6a-9d1c-2f3b4a5c6d7e', event_type: 'fall', detected_at: '2026-12-02T12:30:00.000Z', activity_code: 'slow_walk', measurement_sample_id: null } }],
+
+  ['get', '/me/measurements/latest', 'Ölçüm', 'Son ölçüm ve son geçerli değerler'],
+  ['get', '/me/measurements', 'Ölçüm', 'Ölçüm geçmişi', { params: [query('start_date', { type: 'string', format: 'date-time' }), query('end_date', { type: 'string', format: 'date-time' }), query('device_id', { type: 'string' }), ...pagination] }],
+  ['get', '/me/summary', 'Ölçüm', 'Sağlık özeti'],
+
+  ['get', '/me/thresholds', 'Eşik', 'Fizyolojik eşikler'],
+  ['put', '/me/thresholds', 'Eşik', 'Fizyolojik eşikleri değiştir (tam değiştirme)', { body: { hr_critical_low_bpm: 50, hr_warning_low_bpm: 60, hr_warning_high_bpm: 100, hr_critical_high_bpm: 120, spo2_critical_low_percent: 91, spo2_warning_low_percent: 95, gsr_warning_delta_pct: 10, gsr_high_delta_pct: 20, is_enabled: true } }],
+  ['get', '/me/fall-thresholds', 'Eşik', 'Tüm aktivitelerin düşme eşikleri (m/s²)'],
+  ['get', '/me/fall-thresholds/{activityCode}', 'Eşik', 'Tek aktivitenin düşme eşiği', { params: [activityParam] }],
+  ['put', '/me/fall-thresholds/{activityCode}', 'Eşik', 'Tek aktivitenin düşme eşiğini değiştir', { params: [activityParam], body: { freefall_threshold_mps2: 3.0, impact_threshold_mps2: 18.0, still_std_threshold_mps2: 1.4, still_duration_ms: 1000 } }],
+  ['get', '/me/device-config/{activityCode}', 'Eşik', 'Cihaza yazılacak ayar ve BLE komutları', { params: [activityParam] }],
+
+  ['get', '/me/events', 'Olay', 'Olayları listele', { params: [query('status', { type: 'string', enum: ['pending', 'cancelled', 'escalated', 'resolved'] }), ...pagination] }],
+  ['put', '/me/events/{id}', 'Olay', 'Olayı iptal et / çöz', { params: [pathParam('id', 'Olay kimliği')], body: { action: 'cancel', resolution_reason: 'Kullanıcı güvende olduğunu onayladı.' } }],
+
+  ['get', '/me/contacts', 'Acil kişi', 'Acil kişileri listele'],
+  ['post', '/me/contacts', 'Acil kişi', 'Acil kişi ekle', { status: 201, body: { linked_user_id: null, full_name: 'Ahmet Yılmaz', phone_number: '+905551112233', priority: 1 } }],
+  ['delete', '/me/contacts/{contactId}', 'Acil kişi', 'Acil kişiyi pasifleştir', { params: [pathParam('contactId', 'Kişi kimliği')] }],
+
+  ['post', '/me/access', 'Erişim izni', 'Yakına erişim daveti gönder', { status: 201, body: { viewer_id: '2' } }],
+  ['get', '/me/access', 'Erişim izni', 'Gelen/giden izinler'],
+  ['put', '/me/access/{id}', 'Erişim izni', 'Daveti kabul et / reddet', { params: [pathParam('id', 'İzin kimliği')], body: { action: 'accept' } }],
+  ['delete', '/me/access/{id}', 'Erişim izni', 'İzni iptal et', { params: [pathParam('id', 'İzin kimliği')] }],
+
+  ['post', '/me/push-tokens', 'Bildirim', 'Push token kaydet', { status: 201, body: { provider: 'fcm', platform: 'android', installation_id: 'APP-INSTALLATION-001', token: 'FCM_DEVICE_TOKEN' } }],
+  ['delete', '/me/push-tokens/{id}', 'Bildirim', 'Push token pasifleştir', { params: [pathParam('id', 'Token kimliği')] }],
+  ['get', '/me/notifications', 'Bildirim', 'Bildirimleri listele', { params: pagination }],
+  ['put', '/me/notifications/{id}/read', 'Bildirim', 'Okundu işaretle', { params: [pathParam('id', 'Bildirim kimliği')], body: {} }],
+
+  ['post', '/profiles', 'Profil', 'Profil oluştur (hesap başına en fazla 5)', { status: 201, body: { first_name: 'Ayşe', last_name: 'Kılınç', description: 'Annem' } }],
+  ['get', '/profiles', 'Profil', 'Profilleri listele'],
+  ['get', '/profiles/{profileId}', 'Profil', 'Profil detayı', { params: [pathParam('profileId', 'Profil kimliği')] }],
+  ['put', '/profiles/{profileId}', 'Profil', 'Profili güncelle (tam değiştirme)', { params: [pathParam('profileId', 'Profil kimliği')], body: { first_name: 'Ayşe', last_name: 'Kılınç', description: null } }],
+  ['delete', '/profiles/{profileId}', 'Profil', 'Profili sil (yumuşak silme; ölçüm/olay kayıtları korunur)', { params: [pathParam('profileId', 'Profil kimliği')] }],
+  ['get', '/profiles/{profileId}/photo', 'Profil', 'Profil fotoğrafı (görsel dosya)', { params: [pathParam('profileId', 'Profil kimliği')], binaryResponse: true }],
+  ['put', '/profiles/{profileId}/photo', 'Profil', 'Profil fotoğrafı yükle/değiştir (JPEG/PNG/WebP, en fazla 2 MB)', { params: [pathParam('profileId', 'Profil kimliği')], multipart: true }],
+  ['delete', '/profiles/{profileId}/photo', 'Profil', 'Profil fotoğrafını sil', { params: [pathParam('profileId', 'Profil kimliği')] }],
+
+  ['post', '/profiles/{profileId}/devices', 'Bileklik eşleştirme', 'Bilekliği profile ata ({device_id} veya {device_code, name})', { status: 201, params: [pathParam('profileId', 'Profil kimliği')], body: { device_id: '5' } }],
+  ['delete', '/profiles/{profileId}/devices/{deviceId}', 'Bileklik eşleştirme', 'Bilekliği profilden ayır', { params: [pathParam('profileId', 'Profil kimliği'), pathParam('deviceId', 'Cihaz kimliği')] }],
+  ['put', '/devices/{deviceId}/transfer', 'Bileklik eşleştirme', 'Aktarım: move (başka profile) | initiate / accept / cancel (başka hesaba devir)', { params: [pathParam('deviceId', 'Cihaz kimliği')], body: { action: 'move', target_profile_id: '13' } }],
+
+  ['get', '/users/{id}/measurements/latest', 'Yakın erişimi', 'Son ölçüm (sahip veya kabul edilmiş yakın)', { params: [pathParam('id', 'Veri sahibinin kullanıcı kimliği')] }],
+  ['get', '/users/{id}/measurements', 'Yakın erişimi', 'Ölçüm geçmişi', { params: [pathParam('id', 'Veri sahibinin kullanıcı kimliği'), ...pagination] }],
+  ['get', '/users/{id}/summary', 'Yakın erişimi', 'Sağlık özeti', { params: [pathParam('id', 'Veri sahibinin kullanıcı kimliği')] }],
+  ['get', '/users/{id}/thresholds', 'Yakın erişimi', 'Eşikler (salt okuma)', { params: [pathParam('id', 'Veri sahibinin kullanıcı kimliği')] }],
+  ['get', '/users/{id}/events', 'Yakın erişimi', 'Olaylar', { params: [pathParam('id', 'Veri sahibinin kullanıcı kimliği'), ...pagination] }],
 ];
 
-const deviceSecurity = [{ deviceCodeAuth: [], deviceKeyAuth: [] }];
-const bearerSecurity = [{ bearerAuth: [] }];
+const paths = {};
+for (const [method, path, tag, summary, opts = {}] of ENDPOINTS) {
+  const status = opts.status ?? 200;
+  const op = {
+    tags: [tag],
+    summary,
+    ...(opts.auth === false ? {} : { security: bearer }),
+    ...(opts.params ? { parameters: opts.params } : {}),
+    ...(opts.body !== undefined
+      ? { requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' }, example: opts.body } } } }
+      : {}),
+    ...(opts.multipart
+      ? {
+          requestBody: {
+            required: true,
+            content: {
+              'multipart/form-data': {
+                schema: { type: 'object', required: ['photo'], properties: { photo: { type: 'string', format: 'binary' } } },
+              },
+            },
+          },
+        }
+      : {}),
+    responses: {
+      [status]: opts.binaryResponse
+        ? {
+            description: 'Görsel dosya',
+            content: Object.fromEntries(['image/jpeg', 'image/png', 'image/webp'].map((m) => [m, { schema: { type: 'string', format: 'binary' } }])),
+          }
+        : ok(status === 201 ? 'Oluşturuldu' : 'Başarılı'),
+      ...(opts.multipart ? { 413: err } : {}),
+      400: err,
+      401: err,
+      403: err,
+      404: err,
+      409: err,
+      422: err,
+      500: err,
+    },
+  };
+  paths[`/api/v1${path}`] = { ...(paths[`/api/v1${path}`] || {}), [method]: op };
+}
 
 export const swaggerSpec = {
   openapi: '3.0.3',
   info: {
     title: 'ÜLGEN IoT Akıllı Sağlık Bilekliği Backend API',
-    version: '1.1.0',
+    version: '1.7.0',
     description:
-      'ÜLGEN (ESP32 → Flutter → Node.js Express → MySQL) akıllı sağlık bilekliği backend servisi OpenAPI 3.0 dokümantasyonu.',
+      'ESP32 → BLE → Flutter → Node.js API → MySQL. Tüm istekler kullanıcı JWT\'si ile yapılır; ' +
+      'sahip işlemleri /me, /profiles, /devices ve /measurements/batch (yalnızca role=monitored), ' +
+      'yakın (viewer) erişimi /users/{id} altındadır. ' +
+      'Erişim token\'ı süresi dolunca /auth/refresh kullanılır. Alan kuralları: endpoint.md v1.7.',
   },
-  servers: [
-    {
-      url: '/',
-      description: 'Aktif Sunucu',
-    },
-    {
-      url: `http://localhost:${env.PORT}`,
-      description: 'Yerel Geliştirme Sunucusu',
-    },
-  ],
-  tags: [
-    { name: 'Health', description: 'Servis sağlık kontrolü' },
-    { name: 'Auth', description: 'Kullanıcı kayıt ve JWT giriş işlemleri' },
-    { name: 'Users', description: 'Kullanıcı profil işlemleri' },
-    { name: 'Devices', description: 'Bileklik eşleştirme ve heartbeat işlemleri' },
-    { name: 'Measurements', description: 'Sensör verisi gönderme, son ölçüm, geçmiş ve sağlık özeti' },
-    { name: 'Thresholds', description: 'Kişisel sağlık eşik değerleri' },
-    { name: 'Events', description: 'Acil durum olayları ve geri sayım yönetimi' },
-    { name: 'Contacts', description: 'Acil durum kişileri' },
-    { name: 'Access', description: 'Kullanıcılar arası veri görüntüleme izinleri' },
-    { name: 'PushTokens', description: 'Mobil uygulama push bildirim tokenları' },
-    { name: 'Notifications', description: 'Bildirim listeleme ve okundu işaretleme' },
-  ],
+  servers: [{ url: '/', description: 'Bu sunucu' }],
   components: {
     securitySchemes: {
-      bearerAuth: {
-        type: 'http',
-        scheme: 'bearer',
-        bearerFormat: 'JWT',
-        description: 'Kullanıcı işlemleri için JWT Access Token (Authorization: Bearer <token>)',
-      },
-      deviceCodeAuth: {
-        type: 'apiKey',
-        in: 'header',
-        name: 'X-Device-Code',
-        description: 'Cihaz kodu (örn: ULGEN-ESP32-001)',
-      },
-      deviceKeyAuth: {
-        type: 'apiKey',
-        in: 'header',
-        name: 'X-Device-Key',
-        description: 'Cihaz oluşturulduğunda verilen tek seferlik gizli anahtar',
-      },
+      bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
     },
     schemas: {
+      SuccessResponse: {
+        type: 'object',
+        properties: { success: { type: 'boolean', example: true }, message: { type: 'string' }, data: { type: 'object' } },
+      },
       ErrorResponse: {
         type: 'object',
         properties: {
           success: { type: 'boolean', example: false },
-          message: { type: 'string', example: 'İşlem gerçekleştirilemedi.' },
+          message: { type: 'string' },
           error: {
             type: 'object',
             properties: {
-              code: { type: 'string', example: 'VALIDATION_ERROR' },
-              details: { nullable: true, example: null },
+              code: { type: 'string', enum: ['BAD_REQUEST', 'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'CONFLICT', 'PAYLOAD_TOO_LARGE', 'VALIDATION_ERROR', 'INTERNAL_SERVER_ERROR'] },
+              details: { nullable: true },
             },
           },
-        },
-      },
-      Pagination: {
-        type: 'object',
-        properties: {
-          page: { type: 'integer', example: 1 },
-          limit: { type: 'integer', example: 20 },
-          total: { type: 'integer', example: 1 },
-          total_pages: { type: 'integer', example: 1 },
-        },
-      },
-      User: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', example: '1' },
-          full_name: { type: 'string', example: 'Meryem Kılınç' },
-          email: { type: 'string', format: 'email', example: 'meryem@example.com' },
-          is_active: { type: 'boolean', example: true },
-          created_at: { type: 'string', format: 'date-time', example: '2026-11-08T12:00:00.000Z' },
-          updated_at: { type: 'string', format: 'date-time', example: '2026-11-08T12:00:00.000Z' },
-        },
-      },
-      Device: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', example: '1' },
-          user_id: { type: 'string', example: '1' },
-          device_code: { type: 'string', example: 'ULGEN-ESP32-001' },
-          name: { type: 'string', example: 'Ülgen Akıllı Bileklik' },
-          battery_level: { type: 'integer', nullable: true, example: 85 },
-          firmware_version: { type: 'string', nullable: true, example: '1.0.0' },
-          last_seen_at: { type: 'string', format: 'date-time', nullable: true },
-          is_active: { type: 'boolean', example: true },
-          created_at: { type: 'string', format: 'date-time' },
-          updated_at: { type: 'string', format: 'date-time' },
-        },
-      },
-      Measurement: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', example: '501' },
-          device_id: { type: 'string', example: '1' },
-          sample_id: { type: 'string', example: 'SAMPLE-000001' },
-          measured_at: { type: 'string', format: 'date-time', example: '2026-11-08T12:30:15.250Z' },
-          received_at: { type: 'string', format: 'date-time', example: '2026-11-08T12:30:15.500Z' },
-          heart_rate_bpm: { type: 'number', nullable: true, example: 78.5 },
-          spo2_percent: { type: 'number', nullable: true, example: 98.0 },
-          gsr_raw: { type: 'integer', nullable: true, example: 1250 },
-          stress_index: { type: 'number', nullable: true, example: 32.5 },
-          movement: { type: 'string', example: 'walking' },
-          wear_detected: { type: 'boolean', nullable: true, example: true },
-          heart_rate_valid: { type: 'boolean', example: true },
-          spo2_valid: { type: 'boolean', example: true },
-          gsr_valid: { type: 'boolean', example: true },
-          stress_valid: { type: 'boolean', example: true },
-        },
-      },
-      LastValidMeasurement: {
-        type: 'object',
-        properties: {
-          heart_rate_bpm: {
-            nullable: true,
-            type: 'object',
-            properties: {
-              value: { type: 'number', example: 78.5 },
-              measured_at: { type: 'string', format: 'date-time' },
-            },
-          },
-          spo2_percent: {
-            nullable: true,
-            type: 'object',
-            properties: {
-              value: { type: 'number', example: 98.0 },
-              measured_at: { type: 'string', format: 'date-time' },
-            },
-          },
-          gsr_raw: {
-            nullable: true,
-            type: 'object',
-            properties: {
-              value: { type: 'integer', example: 1250 },
-              measured_at: { type: 'string', format: 'date-time' },
-            },
-          },
-          stress_index: {
-            nullable: true,
-            type: 'object',
-            properties: {
-              value: { type: 'number', example: 32.5 },
-              measured_at: { type: 'string', format: 'date-time' },
-            },
-          },
-        },
-      },
-      Threshold: {
-        type: 'object',
-        properties: {
-          user_id: { type: 'string', example: '1' },
-          min_heart_rate_bpm: { type: 'number', nullable: true, example: 50 },
-          max_heart_rate_bpm: { type: 'number', nullable: true, example: 120 },
-          min_spo2_percent: { type: 'number', nullable: true, example: 90 },
-          fall_impact_threshold_g: { type: 'number', nullable: true, example: 2.5 },
-          stress_threshold: { type: 'number', nullable: true, example: 70 },
-          is_enabled: { type: 'boolean', example: true },
-          created_at: { type: 'string', format: 'date-time' },
-          updated_at: { type: 'string', format: 'date-time' },
-        },
-      },
-      Event: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', example: '25' },
-          user_id: { type: 'string', example: '1' },
-          device_id: { type: 'string', example: '1' },
-          measurement_id: { type: 'string', nullable: true, example: '501' },
-          event_key: { type: 'string', example: 'SAMPLE-000001-fall' },
-          event_type: {
-            type: 'string',
-            enum: ['fall', 'high_heart_rate', 'low_heart_rate', 'low_spo2', 'high_stress'],
-          },
-          status: {
-            type: 'string',
-            enum: ['pending', 'cancelled', 'escalated', 'resolved'],
-          },
-          detected_at: { type: 'string', format: 'date-time' },
-          countdown_seconds: { type: 'integer', example: 30 },
-          deadline_at: { type: 'string', format: 'date-time' },
-          resolved_at: { type: 'string', format: 'date-time', nullable: true },
-          resolution_reason: { type: 'string', nullable: true },
-          created_at: { type: 'string', format: 'date-time' },
-          updated_at: { type: 'string', format: 'date-time' },
-        },
-      },
-      Contact: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', example: '10' },
-          user_id: { type: 'string', example: '1' },
-          linked_user_id: { type: 'string', nullable: true, example: '2' },
-          full_name: { type: 'string', example: 'Ahmet Yılmaz' },
-          phone_number: { type: 'string', nullable: true, example: '+905551112233' },
-          priority: { type: 'integer', example: 1 },
-          is_active: { type: 'boolean', example: true },
-          phone_verified_at: { type: 'string', format: 'date-time', nullable: true },
-          created_at: { type: 'string', format: 'date-time' },
-          updated_at: { type: 'string', format: 'date-time' },
-        },
-      },
-      AccessPermission: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', example: '15' },
-          owner_id: { type: 'string', example: '1' },
-          viewer_id: { type: 'string', example: '2' },
-          status: { type: 'string', enum: ['pending', 'accepted', 'rejected', 'revoked'] },
-          created_at: { type: 'string', format: 'date-time' },
-          updated_at: { type: 'string', format: 'date-time' },
-          accepted_at: { type: 'string', format: 'date-time', nullable: true },
-          revoked_at: { type: 'string', format: 'date-time', nullable: true },
-        },
-      },
-      PushToken: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', example: '30' },
-          user_id: { type: 'string', example: '1' },
-          provider: { type: 'string', example: 'fcm' },
-          platform: { type: 'string', enum: ['android', 'ios'], example: 'android' },
-          installation_id: { type: 'string', example: 'APP-INSTALLATION-001' },
-          is_active: { type: 'boolean', example: true },
-          created_at: { type: 'string', format: 'date-time' },
-          updated_at: { type: 'string', format: 'date-time' },
-          last_registered_at: { type: 'string', format: 'date-time' },
-          last_used_at: { type: 'string', format: 'date-time', nullable: true },
-          revoked_at: { type: 'string', format: 'date-time', nullable: true },
-        },
-      },
-      Notification: {
-        type: 'object',
-        properties: {
-          id: { type: 'string', example: '100' },
-          event_id: { type: 'string', example: '25' },
-          recipient_user_id: { type: 'string', nullable: true, example: '1' },
-          recipient_contact_id: { type: 'string', nullable: true, example: null },
-          title: { type: 'string', example: 'Acil Durum Uyarısı' },
-          message: { type: 'string', example: 'Acil durum algılandı.' },
-          type: { type: 'string', enum: ['countdown', 'emergency'] },
-          channel: { type: 'string', enum: ['push', 'sms'] },
-          status: {
-            type: 'string',
-            enum: ['queued', 'sending', 'sent', 'delivered', 'failed', 'cancelled'],
-          },
-          sent_at: { type: 'string', format: 'date-time', nullable: true },
-          read_at: { type: 'string', format: 'date-time', nullable: true },
-          provider_message_id: { type: 'string', nullable: true },
         },
       },
     },
   },
-  paths: {
-    '/api/v1/health': {
-      get: {
-        tags: ['Health'],
-        summary: 'Servis sağlık kontrolü',
-        responses: {
-          200: {
-            description: 'Servis çalışıyor',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  status: { type: 'string', example: 'ok' },
-                  project: { type: 'string' },
-                  version: { type: 'string', example: '1.1.0' },
-                  timestamp: { type: 'string', format: 'date-time' },
-                },
-              })
-            ),
-          },
-        },
-      },
-    },
-    '/api/v1/auth/register': {
-      post: {
-        tags: ['Auth'],
-        summary: 'Kullanıcı kaydı',
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            required: ['full_name', 'email', 'password'],
-            properties: {
-              full_name: { type: 'string', example: 'Meryem Kılınç' },
-              email: { type: 'string', format: 'email', example: 'meryem@example.com' },
-              password: { type: 'string', minLength: 6, example: 'StrongPassword123' },
-            },
-          }),
-        },
-        responses: {
-          201: {
-            description: 'Kullanıcı oluşturuldu',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: { user: { $ref: '#/components/schemas/User' } },
-              })
-            ),
-          },
-          409: errorResponseRef,
-          422: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/auth/login': {
-      post: {
-        tags: ['Auth'],
-        summary: 'Kullanıcı girişi',
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            required: ['email', 'password'],
-            properties: {
-              email: { type: 'string', format: 'email', example: 'meryem@example.com' },
-              password: { type: 'string', example: 'StrongPassword123' },
-            },
-          }),
-        },
-        responses: {
-          200: {
-            description: 'Giriş başarılı',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  access_token: { type: 'string' },
-                  token_type: { type: 'string', example: 'Bearer' },
-                  expires_in: { type: 'integer', example: 3600 },
-                  user: { $ref: '#/components/schemas/User' },
-                },
-              })
-            ),
-          },
-          401: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/me': {
-      get: {
-        tags: ['Users'],
-        summary: 'Giriş yapan kullanıcının bilgilerini getirme',
-        security: bearerSecurity,
-        responses: {
-          200: {
-            description: 'Kullanıcı bilgileri',
-            content: jsonContent(successSchema({ $ref: '#/components/schemas/User' })),
-          },
-          401: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/devices': {
-      post: {
-        tags: ['Devices'],
-        summary: 'Yeni cihaz ekleme (tek seferlik device_key üretir)',
-        security: bearerSecurity,
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            required: ['device_code', 'name'],
-            properties: {
-              device_code: { type: 'string', example: 'ULGEN-ESP32-001' },
-              name: { type: 'string', example: 'Ülgen Akıllı Bileklik' },
-              firmware_version: { type: 'string', example: '1.0.0' },
-            },
-          }),
-        },
-        responses: {
-          201: {
-            description: 'Cihaz eklendi',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  device: { $ref: '#/components/schemas/Device' },
-                  device_key: { type: 'string', example: 'ONE_TIME_DEVICE_SECRET' },
-                },
-              })
-            ),
-          },
-          409: errorResponseRef,
-          422: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/me/devices': {
-      get: {
-        tags: ['Devices'],
-        summary: 'Kullanıcının cihazlarını listeleme',
-        security: bearerSecurity,
-        responses: {
-          200: {
-            description: 'Cihaz listesi',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  devices: { type: 'array', items: { $ref: '#/components/schemas/Device' } },
-                },
-              })
-            ),
-          },
-          401: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/device/heartbeat': {
-      post: {
-        tags: ['Devices'],
-        summary: 'Cihaz durumunu güncelleme (ESP32 / Cihaz kimlik doğrulamalı)',
-        security: deviceSecurity,
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            properties: {
-              battery_level: { type: 'integer', minimum: 0, maximum: 100, example: 85 },
-              firmware_version: { type: 'string', example: '1.0.0' },
-            },
-          }),
-        },
-        responses: {
-          200: {
-            description: 'Cihaz durumu güncellendi',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  device_id: { type: 'string', example: '1' },
-                  battery_level: { type: 'integer', nullable: true, example: 85 },
-                  firmware_version: { type: 'string', nullable: true, example: '1.0.0' },
-                  is_active: { type: 'boolean', example: true },
-                  last_seen_at: { type: 'string', format: 'date-time' },
-                  created_at: { type: 'string', format: 'date-time' },
-                  updated_at: { type: 'string', format: 'date-time' },
-                },
-              })
-            ),
-          },
-          401: errorResponseRef,
-          422: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/device/measurements': {
-      post: {
-        tags: ['Measurements'],
-        summary: 'Sensör verisi gönderme (idempotent sample_id destekli)',
-        security: deviceSecurity,
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            required: ['sample_id', 'measured_at'],
-            properties: {
-              sample_id: { type: 'string', example: 'SAMPLE-000001' },
-              measured_at: { type: 'string', format: 'date-time', example: '2026-11-08T12:30:15.250Z' },
-              heart_rate_bpm: { type: 'number', nullable: true, example: 78.5 },
-              spo2_percent: { type: 'number', nullable: true, example: 98.0 },
-              gsr_raw: { type: 'integer', nullable: true, example: 1250 },
-              stress_index: { type: 'number', nullable: true, example: 32.5 },
-              movement: { type: 'string', example: 'walking' },
-              wear_detected: { type: 'boolean', nullable: true, example: true },
-              heart_rate_valid: { type: 'boolean', example: true },
-              spo2_valid: { type: 'boolean', example: true },
-              gsr_valid: { type: 'boolean', example: true },
-              stress_valid: { type: 'boolean', example: true },
-              fall_detected: { type: 'boolean', example: false },
-              impact_g: { type: 'number', nullable: true, example: 1.1 },
-            },
-          }),
-        },
-        responses: {
-          201: {
-            description: 'Sensör verisi kaydedildi',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  measurement_id: { type: 'string', example: '501' },
-                  device_id: { type: 'string', example: '1' },
-                  sample_id: { type: 'string', example: 'SAMPLE-000001' },
-                  measured_at: { type: 'string', format: 'date-time' },
-                  received_at: { type: 'string', format: 'date-time' },
-                },
-              })
-            ),
-          },
-          200: { description: 'Aynı sample_id ve aynı veri (idempotent tekrar)' },
-          409: errorResponseRef,
-          422: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/{id}/measurements/latest': {
-      get: {
-        tags: ['Measurements'],
-        summary: 'Son sensör paketini ve son geçerli değerleri getirme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Kullanıcı ID')],
-        responses: {
-          200: {
-            description: 'Son ölçüm ve sensör bazlı son geçerli değerler',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  measurement: { allOf: [{ $ref: '#/components/schemas/Measurement' }], nullable: true },
-                  last_valid: { $ref: '#/components/schemas/LastValidMeasurement' },
-                },
-              })
-            ),
-          },
-          403: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/{id}/measurements': {
-      get: {
-        tags: ['Measurements'],
-        summary: 'Sensör ölçüm geçmişini sayfalı getirme',
-        security: bearerSecurity,
-        parameters: [
-          idParam('id', 'Kullanıcı ID'),
-          { name: 'start_date', in: 'query', required: false, schema: { type: 'string', format: 'date-time' } },
-          { name: 'end_date', in: 'query', required: false, schema: { type: 'string', format: 'date-time' } },
-          ...paginationParams,
-        ],
-        responses: {
-          200: {
-            description: 'Ölçüm geçmişi',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  measurements: { type: 'array', items: { $ref: '#/components/schemas/Measurement' } },
-                  pagination: { $ref: '#/components/schemas/Pagination' },
-                },
-              })
-            ),
-          },
-          403: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/{id}/summary': {
-      get: {
-        tags: ['Measurements'],
-        summary: 'Kullanıcı sağlık özetini getirme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Kullanıcı ID')],
-        responses: {
-          200: {
-            description: 'Sağlık özeti',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  user_id: { type: 'string', example: '1' },
-                  latest_measurement: { type: 'object', nullable: true },
-                  last_valid_measurement: { $ref: '#/components/schemas/LastValidMeasurement' },
-                  device: { allOf: [{ $ref: '#/components/schemas/Device' }], nullable: true },
-                  active_event_count: { type: 'integer', example: 0 },
-                },
-              })
-            ),
-          },
-          403: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/{id}/thresholds': {
-      get: {
-        tags: ['Thresholds'],
-        summary: 'Kullanıcı sağlık eşik değerlerini getirme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Kullanıcı ID')],
-        responses: {
-          200: {
-            description: 'Eşik değerleri',
-            content: jsonContent(successSchema({ $ref: '#/components/schemas/Threshold' })),
-          },
-          404: errorResponseRef,
-        },
-      },
-      put: {
-        tags: ['Thresholds'],
-        summary: 'Kullanıcı sağlık eşik değerlerini oluşturma / güncelleme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Kullanıcı ID')],
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            properties: {
-              min_heart_rate_bpm: { type: 'number', nullable: true, example: 50 },
-              max_heart_rate_bpm: { type: 'number', nullable: true, example: 120 },
-              min_spo2_percent: { type: 'number', nullable: true, example: 90 },
-              fall_impact_threshold_g: { type: 'number', nullable: true, example: 2.5 },
-              stress_threshold: { type: 'number', nullable: true, example: 70 },
-              is_enabled: { type: 'boolean', example: true },
-            },
-          }),
-        },
-        responses: {
-          200: {
-            description: 'Eşik değerleri güncellendi',
-            content: jsonContent(successSchema({ $ref: '#/components/schemas/Threshold' })),
-          },
-          422: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/{id}/events': {
-      get: {
-        tags: ['Events'],
-        summary: 'Acil durum olaylarını listeleme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Kullanıcı ID'), ...paginationParams],
-        responses: {
-          200: {
-            description: 'Acil durum listesi',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  events: { type: 'array', items: { $ref: '#/components/schemas/Event' } },
-                  pagination: { $ref: '#/components/schemas/Pagination' },
-                },
-              })
-            ),
-          },
-          403: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/events/{id}': {
-      put: {
-        tags: ['Events'],
-        summary: 'Acil durum geri sayımını iptal etme veya olayı çözme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Olay ID')],
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            required: ['action'],
-            properties: {
-              action: { type: 'string', enum: ['cancel', 'resolve'], example: 'cancel' },
-              resolution_reason: {
-                type: 'string',
-                nullable: true,
-                example: 'Kullanıcı güvende olduğunu onayladı.',
-              },
-            },
-          }),
-        },
-        responses: {
-          200: {
-            description: 'Olay durumu güncellendi',
-            content: jsonContent(successSchema({ $ref: '#/components/schemas/Event' })),
-          },
-          403: errorResponseRef,
-          404: errorResponseRef,
-          409: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/{id}/contacts': {
-      get: {
-        tags: ['Contacts'],
-        summary: 'Acil durum kişilerini listeleme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Kullanıcı ID')],
-        responses: {
-          200: {
-            description: 'Acil durum kişileri',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  contacts: { type: 'array', items: { $ref: '#/components/schemas/Contact' } },
-                },
-              })
-            ),
-          },
-        },
-      },
-      post: {
-        tags: ['Contacts'],
-        summary: 'Acil durum kişisi ekleme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Kullanıcı ID')],
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            required: ['full_name'],
-            properties: {
-              linked_user_id: { type: 'string', nullable: true, example: null },
-              full_name: { type: 'string', example: 'Ahmet Yılmaz' },
-              phone_number: { type: 'string', nullable: true, example: '+905551112233' },
-              priority: { type: 'integer', minimum: 1, default: 1, example: 1 },
-            },
-          }),
-        },
-        responses: {
-          201: {
-            description: 'Acil durum kişisi eklendi',
-            content: jsonContent(successSchema({ $ref: '#/components/schemas/Contact' })),
-          },
-          409: errorResponseRef,
-          422: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/{id}/contacts/{contactId}': {
-      delete: {
-        tags: ['Contacts'],
-        summary: 'Acil durum kişisini pasifleştirme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Kullanıcı ID'), idParam('contactId', 'Kişi ID')],
-        responses: {
-          200: {
-            description: 'Kişi pasifleştirildi',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  id: { type: 'string', example: '10' },
-                  is_active: { type: 'boolean', example: false },
-                  created_at: { type: 'string', format: 'date-time' },
-                  updated_at: { type: 'string', format: 'date-time' },
-                },
-              })
-            ),
-          },
-          404: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/{id}/access': {
-      post: {
-        tags: ['Access'],
-        summary: 'Yakın kullanıcıya veri görüntüleme izni isteği gönderme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Veri sahibi kullanıcı ID')],
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            required: ['viewer_id'],
-            properties: {
-              viewer_id: { type: 'string', example: '2' },
-            },
-          }),
-        },
-        responses: {
-          201: {
-            description: 'Erişim isteği oluşturuldu',
-            content: jsonContent(successSchema({ $ref: '#/components/schemas/AccessPermission' })),
-          },
-          409: errorResponseRef,
-          422: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/me/access': {
-      get: {
-        tags: ['Access'],
-        summary: 'Gelen ve giden erişim izinlerini listeleme',
-        security: bearerSecurity,
-        responses: {
-          200: {
-            description: 'Erişim izinleri',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  incoming: {
-                    type: 'array',
-                    items: { $ref: '#/components/schemas/AccessPermission' },
-                  },
-                  outgoing: {
-                    type: 'array',
-                    items: { $ref: '#/components/schemas/AccessPermission' },
-                  },
-                },
-              })
-            ),
-          },
-        },
-      },
-    },
-    '/api/v1/access/{id}': {
-      put: {
-        tags: ['Access'],
-        summary: 'Erişim isteğini kabul etme veya reddetme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Erişim izni ID')],
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            required: ['action'],
-            properties: {
-              action: { type: 'string', enum: ['accept', 'reject'], example: 'accept' },
-            },
-          }),
-        },
-        responses: {
-          200: {
-            description: 'Erişim isteği güncellendi',
-            content: jsonContent(successSchema({ $ref: '#/components/schemas/AccessPermission' })),
-          },
-          403: errorResponseRef,
-          409: errorResponseRef,
-        },
-      },
-      delete: {
-        tags: ['Access'],
-        summary: 'Erişim iznini iptal etme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Erişim izni ID')],
-        responses: {
-          200: {
-            description: 'Erişim izni iptal edildi',
-            content: jsonContent(successSchema({ $ref: '#/components/schemas/AccessPermission' })),
-          },
-          403: errorResponseRef,
-          404: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/me/push-tokens': {
-      post: {
-        tags: ['PushTokens'],
-        summary: 'Push bildirim tokenı kaydetme',
-        security: bearerSecurity,
-        requestBody: {
-          required: true,
-          content: jsonContent({
-            type: 'object',
-            required: ['provider', 'platform', 'installation_id', 'token'],
-            properties: {
-              provider: { type: 'string', example: 'fcm' },
-              platform: { type: 'string', enum: ['android', 'ios'], example: 'android' },
-              installation_id: { type: 'string', example: 'APP-INSTALLATION-001' },
-              token: { type: 'string', example: 'FCM_DEVICE_TOKEN' },
-            },
-          }),
-        },
-        responses: {
-          201: {
-            description: 'Token kaydedildi',
-            content: jsonContent(successSchema({ $ref: '#/components/schemas/PushToken' })),
-          },
-          422: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/me/push-tokens/{id}': {
-      delete: {
-        tags: ['PushTokens'],
-        summary: 'Push bildirim tokenını pasifleştirme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Push Token ID')],
-        responses: {
-          200: {
-            description: 'Token pasifleştirildi',
-            content: jsonContent(successSchema({ $ref: '#/components/schemas/PushToken' })),
-          },
-          404: errorResponseRef,
-        },
-      },
-    },
-    '/api/v1/users/me/notifications': {
-      get: {
-        tags: ['Notifications'],
-        summary: 'Kullanıcının bildirimlerini listeleme',
-        security: bearerSecurity,
-        parameters: [...paginationParams],
-        responses: {
-          200: {
-            description: 'Bildirim listesi',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  notifications: {
-                    type: 'array',
-                    items: { $ref: '#/components/schemas/Notification' },
-                  },
-                  pagination: { $ref: '#/components/schemas/Pagination' },
-                },
-              })
-            ),
-          },
-        },
-      },
-    },
-    '/api/v1/notifications/{id}/read': {
-      put: {
-        tags: ['Notifications'],
-        summary: 'Bildirimi okundu olarak işaretleme',
-        security: bearerSecurity,
-        parameters: [idParam('id', 'Bildirim ID')],
-        requestBody: {
-          required: false,
-          content: jsonContent({ type: 'object', example: {} }),
-        },
-        responses: {
-          200: {
-            description: 'Bildirim okundu olarak işaretlendi',
-            content: jsonContent(
-              successSchema({
-                type: 'object',
-                properties: {
-                  id: { type: 'string', example: '100' },
-                  read_at: { type: 'string', format: 'date-time' },
-                },
-              })
-            ),
-          },
-          404: errorResponseRef,
-        },
-      },
-    },
-  },
+  paths,
 };

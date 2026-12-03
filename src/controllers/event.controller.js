@@ -1,29 +1,38 @@
 import { EventService } from '../services/event.service.js';
 import { sendSuccess } from '../utils/apiResponse.js';
 import { HTTP_STATUS } from '../constants/index.js';
+import { targetUserId } from './measurement.controller.js';
 
 export class EventController {
-  static async listUserEvents(req, res, next) {
+  static async create(req, res, next) {
     try {
-      const data = await EventService.listUserEvents(req.params.id, req.query || {});
-      return sendSuccess(res, data, 'Acil durum kayıtları getirildi.', HTTP_STATUS.OK);
+      const { created, data } = await EventService.createFromPhone(req.device, req.body || {});
+      return sendSuccess(
+        res,
+        data,
+        created ? 'Acil durum olayı oluşturuldu.' : 'Olay zaten kayıtlı; mevcut olay döndürüldü.',
+        created ? HTTP_STATUS.CREATED : HTTP_STATUS.OK
+      );
     } catch (error) {
       return next(error);
     }
   }
 
-  static async updateEvent(req, res, next) {
+  static async list(req, res, next) {
     try {
-      const data = await EventService.updateEventStatus(
-        req.user.id,
-        req.params.id,
-        req.body || {}
-      );
+      const data = await EventService.listUserEvents(targetUserId(req), req.query || {});
+      return sendSuccess(res, data, 'Acil durum kayıtları getirildi.');
+    } catch (error) {
+      return next(error);
+    }
+  }
+
+  static async update(req, res, next) {
+    try {
+      const data = await EventService.updateEventStatus(req.user.id, req.params.id, req.body || {});
       const message =
-        req.body?.action === 'resolve'
-          ? 'Acil durum olayı çözüldü.'
-          : 'Acil durum geri sayımı iptal edildi.';
-      return sendSuccess(res, data, message, HTTP_STATUS.OK);
+        req.body?.action === 'resolve' ? 'Acil durum olayı çözüldü.' : 'Acil durum geri sayımı iptal edildi.';
+      return sendSuccess(res, data, message);
     } catch (error) {
       return next(error);
     }

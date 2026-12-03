@@ -1,0 +1,38 @@
+[
+  {
+    "ble_act": 0,
+    "activity_code": "rest"
+  },
+  {
+    "ble_act": 1,
+    "activity_code": "slow_walk"
+  },
+  {
+    "ble_act": 2,
+    "activity_code": "fast_walk"
+  },
+  {
+    "ble_act": 3,
+    "activity_code": "sit_stand"
+  },
+  {
+    "ble_act": 4,
+    "activity_code": "carry_swing"
+  },
+  {
+    "ble_act": 5,
+    "activity_code": "stairs"
+  },
+  {
+    "ble_act": 6,
+    "activity_code": "soft_surface_drop"
+  },
+  {
+    "ble_act": 7,
+    "activity_code": "sudden_direction_change"
+  },
+  {
+    "ble_act": 8,
+    "activity_code": "safe_fall_test"
+  }
+]

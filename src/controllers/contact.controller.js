@@ -5,7 +5,7 @@ import { HTTP_STATUS } from '../constants/index.js';
 export class ContactController {
   static async list(req, res, next) {
     try {
-      const data = await ContactService.listContacts(req.params.id);
+      const data = await ContactService.listContacts(req.user.id);
       return sendSuccess(res, data, 'Acil durum kişileri getirildi.', HTTP_STATUS.OK);
     } catch (error) {
       return next(error);
@@ -14,7 +14,7 @@ export class ContactController {
 
   static async add(req, res, next) {
     try {
-      const data = await ContactService.addContact(req.params.id, req.body || {});
+      const data = await ContactService.addContact(req.user.id, req.body || {});
       return sendSuccess(res, data, 'Acil durum kişisi eklendi.', HTTP_STATUS.CREATED);
     } catch (error) {
       return next(error);
@@ -23,7 +23,7 @@ export class ContactController {
 
   static async deactivate(req, res, next) {
     try {
-      const data = await ContactService.deactivateContact(req.params.id, req.params.contactId);
+      const data = await ContactService.deactivateContact(req.user.id, req.params.contactId);
       return sendSuccess(res, data, 'Acil durum kişisi pasifleştirildi.', HTTP_STATUS.OK);
     } catch (error) {
       return next(error);

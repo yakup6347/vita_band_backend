@@ -64,6 +64,10 @@ export const toNum = (value) => {
   return Number.isNaN(num) ? null : num;
 };
 
+export const isIdString = (value) =>
+  (typeof value === 'string' || (typeof value === 'number' && Number.isSafeInteger(value))) &&
+  /^[1-9]\d*$/.test(String(value));
+
 export const parsePagination = (query) => {
   const pageRaw = parseInt(query?.page ?? '1', 10);
   const limitRaw = parseInt(query?.limit ?? '20', 10);

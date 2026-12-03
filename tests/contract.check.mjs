@@ -1,0 +1,46 @@
+// Belge–kod uyum kontrolü: endpoint.md içindeki GET yanıt örneklerinin anahtarlarını canlı yanıtlarla karşılaştırır.
+// Önce testleri çalıştırın (örnek veriyi oluşturur), sonra: DB_NAME=ulgen_test NODE_ENV=test ENABLE_EVENT_WORKER=false node tests/contract.check.mjs
+import fs from 'node:fs'; import http from 'node:http'; import path from 'node:path';
+const root = process.cwd();
+const { default: app } = await import(path.join(root, 'src/app.js'));
+const { default: pool } = await import(path.join(root, 'src/config/db.js'));
+const { generateToken } = await import(path.join(root, 'src/utils/jwt.js'));
+const doc = fs.readFileSync('endpoint.md', 'utf8').split('\n');
+// "**GET** `/me/...`" başlığından sonraki ilk ```json bloğu = cevap örneği
+const examples = {};
+for (let i = 0; i < doc.length; i++) {
+  const m = doc[i].match(/^\*\*GET\*\* `([^`?]+)/);
+  if (!m || m[1].startsWith('/users') || m[1].endsWith('/photo')) continue;
+  let j = i; while (j < doc.length && doc[j] !== '```json') j++;
+  let k = j + 1; const buf = []; while (doc[k] !== '```') buf.push(doc[k++]);
+  const parsed = JSON.parse(buf.join('\n'));
+  if (parsed.success !== undefined) examples[m[1]] = parsed;
+}
+const shape = (v) => Array.isArray(v) ? (v.length ? [shape(v[0])] : []) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, shape(v[k])])) : null;
+const diff = (a, b, p = '') => {
+  const out = [];
+  if (Array.isArray(a) || Array.isArray(b)) { if (Array.isArray(a) && Array.isArray(b) && a.length && b.length) out.push(...diff(a[0], b[0], p + '[0]')); return out; }
+  if (a && b && typeof a === 'object' && typeof b === 'object') {
+    for (const k of Object.keys(a)) if (!(k in b)) out.push(`belgede var, kodda yok: ${p}.${k}`); else out.push(...diff(a[k], b[k], `${p}.${k}`));
+    for (const k of Object.keys(b)) if (!(k in a)) out.push(`kodda var, belgede yok: ${p}.${k}`);
+  }
+  return out;
+};
+const [[u]] = await pool.query("SELECT id FROM users WHERE email='meryem@example.com'");
+const [[v]] = await pool.query("SELECT id FROM users WHERE email='ahmet@example.com'");
+const [[pu]] = await pool.query("SELECT u.id, MIN(p.id) pid FROM users u JOIN profiles p ON p.user_id = u.id AND p.deleted_at IS NULL WHERE u.email='profil@example.com' GROUP BY u.id");
+const tok = (id) => generateToken({ userId: String(id) });
+const s = http.createServer(app); await new Promise(r => s.listen(0, '127.0.0.1', r));
+const b = `http://127.0.0.1:${s.address().port}/api/v1`;
+let bad = 0;
+for (const [p, ex] of Object.entries(examples)) {
+  const url = p.replace(':activity_code', 'slow_walk').replace('{profile_id}', pu.pid);
+  const token = p.startsWith('/profiles') ? tok(pu.id) : p === '/me/notifications' || p === '/me/access' ? tok(v.id) : tok(u.id);
+  const r = await fetch(b + url, { headers: { Authorization: 'Bearer ' + token } }); const j = await r.json();
+  const d = diff(shape(ex.data), shape(j.data));
+  if (r.status !== 200) d.unshift('HTTP ' + r.status);
+  if (d.length) bad++;
+  console.log(`${d.length ? '✗' : '✓'} GET ${p}${d.length ? '\n    ' + d.join('\n    ') : ''}`);
+}
+console.log(`\n${Object.keys(examples).length} uç karşılaştırıldı, uyumsuz: ${bad}`);
+s.close(); await pool.end();

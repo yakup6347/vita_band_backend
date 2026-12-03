@@ -10,7 +10,10 @@ SET @end_at = '2026-11-08 00:00:00.000';
 -- 1. Latest packet, including invalid measurements. Expected TEST-0003, NULL heart rate.
 SELECT id, sample_id, measured_at, received_at, heart_rate_bpm,
  heart_rate_valid, spo2_percent, spo2_valid, gsr_raw, gsr_valid,
- stress_index, stress_valid, wear_detected, movement
+ stress_index, stress_valid, wear_detected, movement,
+ gsr_change_pct, gsr_baseline_valid, fall_candidate, severity_level,
+ activity_code, config_version, accel_x_mps2, accel_y_mps2,
+ accel_z_mps2, accel_magnitude_mps2
 FROM measurements WHERE device_id = @device_id
 ORDER BY measured_at DESC, id DESC LIMIT 1;
 
@@ -63,3 +66,23 @@ SELECT n.id, e.event_key, n.title, n.type, n.channel,
  n.status, n.sent_at, n.read_at, n.provider_message_id
 FROM notifications AS n JOIN events AS e ON n.event_id = e.id
 WHERE n.recipient_user_id = @viewer_id ORDER BY n.id DESC LIMIT 100;
+
+-- 10. Kisisel V2 esikleri. Ornek veride yeni esikler NULL ve disabled.
+SELECT user_id, hr_critical_low_bpm, hr_warning_low_bpm,
+ hr_warning_high_bpm, hr_critical_high_bpm,
+ spo2_critical_low_percent, spo2_warning_low_percent,
+ gsr_warning_delta_pct, gsr_high_delta_pct, config_version, is_enabled
+FROM thresholds WHERE user_id = @owner_id;
+
+-- 11. Aktivite bazli dusme esikleri. Temel ornek veride liste bos.
+SELECT activity_code, freefall_threshold_mps2, impact_threshold_mps2,
+ still_std_threshold_mps2, still_duration_ms, config_version
+FROM fall_thresholds WHERE user_id = @owner_id ORDER BY activity_code;
+
+-- 12. Tarih araliginda telemetri/ivme gecmisi. NULL = bilinmiyor/gonderilmedi.
+SELECT sample_id, measured_at, activity_code, config_version,
+ gsr_change_pct, gsr_baseline_valid, fall_candidate, severity_level,
+ accel_x_mps2, accel_y_mps2, accel_z_mps2, accel_magnitude_mps2
+FROM measurements
+WHERE device_id = @device_id AND measured_at >= @start_at AND measured_at < @end_at
+ORDER BY measured_at, id LIMIT 100;

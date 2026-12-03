@@ -1,0 +1,31 @@
+{
+  "verification": "Static file/structure checks, not SQL execution",
+  "tables": [
+    "access_permissions",
+    "contacts",
+    "devices",
+    "events",
+    "fall_thresholds",
+    "measurements",
+    "notifications",
+    "push_tokens",
+    "thresholds",
+    "users"
+  ],
+  "columns": {
+    "access_permissions": 8,
+    "contacts": 10,
+    "devices": 11,
+    "events": 14,
+    "fall_thresholds": 9,
+    "measurements": 25,
+    "notifications": 12,
+    "push_tokens": 13,
+    "thresholds": 18,
+    "users": 7
+  },
+  "check_constraints": 55,
+  "foreign_keys": 17,
+  "migration_ddl_statements": 8,
+  "schema_sha256": "66006c8509b8f431842024c4420aeb01bc40d7c328058276b088b146e1e2119b"
+}

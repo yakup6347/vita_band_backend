@@ -7,6 +7,7 @@ export const HTTP_STATUS = {
   FORBIDDEN: 403,
   NOT_FOUND: 404,
   CONFLICT: 409,
+  PAYLOAD_TOO_LARGE: 413,
   UNPROCESSABLE_ENTITY: 422,
   INTERNAL_SERVER_ERROR: 500,
 };
@@ -18,17 +19,81 @@ export const ERROR_CODES = {
   NOT_FOUND: 'NOT_FOUND',
   CONFLICT: 'CONFLICT',
   VALIDATION_ERROR: 'VALIDATION_ERROR',
+  PAYLOAD_TOO_LARGE: 'PAYLOAD_TOO_LARGE',
   INTERNAL_SERVER_ERROR: 'INTERNAL_SERVER_ERROR',
 };
 
+// BLE ACT kimliği (dizi sırası) → activity_code. Kaynak: database/activity_codes.json ve firmware activityName().
+export const ACTIVITY_CODES = [
+  'rest',
+  'slow_walk',
+  'fast_walk',
+  'sit_stand',
+  'carry_swing',
+  'stairs',
+  'soft_surface_drop',
+  'sudden_direction_change',
+  'safe_fall_test',
+];
+
+export const TEST_ACTIVITY_CODE = 'safe_fall_test';
+
+// Veritabanının izin verdiği tüm olay türleri
 export const EVENT_TYPES = [
   'fall',
   'high_heart_rate',
   'low_heart_rate',
   'low_spo2',
   'high_stress',
+  'manual_sos',
 ];
 
+// v1.2 sözleşmesi: telefonun POST ile oluşturabildiği türler. Diğerlerini sunucu ölçümden üretir.
+export const PHONE_EVENT_TYPES = ['fall', 'manual_sos'];
+
 export const EVENT_STATUSES = ['pending', 'cancelled', 'escalated', 'resolved'];
+export const OPEN_EVENT_STATUSES = ['pending', 'escalated'];
 
 export const ACCESS_STATUSES = ['pending', 'accepted', 'rejected', 'revoked'];
+
+// Firmware (esp32_project/src/main.cpp) AlgorithmConfig varsayılanları
+export const DEFAULT_THRESHOLDS = {
+  hr_critical_low_bpm: 50,
+  hr_warning_low_bpm: 60,
+  hr_warning_high_bpm: 100,
+  hr_critical_high_bpm: 120,
+  spo2_critical_low_percent: 91,
+  spo2_warning_low_percent: 95,
+  gsr_warning_delta_pct: 10,
+  gsr_high_delta_pct: 20,
+};
+
+export const DEFAULT_FALL_THRESHOLD = {
+  freefall_threshold_mps2: 3.0,
+  impact_threshold_mps2: 18.0,
+  still_std_threshold_mps2: 1.4,
+  still_duration_ms: 1000,
+};
+
+// Zaman kuralları (endpoint.md §13)
+export const TIME_RULES = {
+  MAX_FUTURE_SKEW_MS: 5 * 60 * 1000,
+  MAX_BACKFILL_AGE_MS: 7 * 24 * 60 * 60 * 1000,
+  EVENT_FRESHNESS_MS: 10 * 60 * 1000,
+  DEVICE_CONNECTED_WINDOW_MS: 60 * 1000,
+};
+
+export const MAX_MEASUREMENT_BATCH = 60;
+export const MAX_FLUTTER_MEASUREMENT_BATCH = 100;
+
+// Sütun türü sınırları (veritabanı INT UNSIGNED / SMALLINT UNSIGNED)
+export const MAX_CONFIG_VERSION = 4294967295;
+export const MAX_UINT32 = 4294967295;
+export const MAX_IMPACT_G = 1000;
+export const MAX_STRESS_INDEX = 1000;
+
+// Hesap rolleri (endpoint.md §3.13): monitored = takip edilen (veri sahibi), follower = takip eden
+export const USER_ROLES = ['monitored', 'follower'];
+
+// Profil yönetimi (endpoint.md §14)
+export const MAX_PROFILES_PER_USER = 5;

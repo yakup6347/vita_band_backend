@@ -102,9 +102,9 @@ export class ContactService {
     }
 
     const priority = body.priority === undefined || body.priority === null ? 1 : Number(body.priority);
-    if (!Number.isInteger(priority) || priority <= 0) {
+    if (!Number.isInteger(priority) || priority <= 0 || priority > 65535) {
       throw new AppError(
-        'priority 0\'dan büyük bir tam sayı olmalıdır.',
+        'priority 1 ile 65535 arasında bir tam sayı olmalıdır.',
         HTTP_STATUS.UNPROCESSABLE_ENTITY,
         ERROR_CODES.VALIDATION_ERROR
       );

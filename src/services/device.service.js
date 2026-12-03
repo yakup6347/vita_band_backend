@@ -1,157 +1,189 @@
-import crypto from 'crypto';
 import pool from '../config/db.js';
-import { hashPassword } from '../utils/password.js';
 import { AppError } from '../middlewares/error.middleware.js';
-import { ERROR_CODES, HTTP_STATUS } from '../constants/index.js';
-import { toBool, toIsoUtc, toNum, toStringId } from '../utils/apiResponse.js';
+import { ERROR_CODES, HTTP_STATUS, MAX_CONFIG_VERSION, TIME_RULES } from '../constants/index.js';
+import { isIdString, toBool, toIsoUtc, toNum, toStringId } from '../utils/apiResponse.js';
+import { withTransaction } from '../utils/db.js';
+import { FieldErrors, readActivityCode, readNumber, readString } from '../utils/validation.js';
+import { cancelPendingTransfers, lockUserRow, unassignDevice } from './assignment.helpers.js';
+import { ThresholdService } from './threshold.service.js';
 
-export const formatDevice = (row, includeUserId = true) => {
-  const base = {
-    id: toStringId(row.id),
-    ...(includeUserId ? { user_id: toStringId(row.user_id) } : {}),
-    device_code: row.device_code,
-    name: row.name,
-    battery_level: toNum(row.battery_level),
-    firmware_version: row.firmware_version ?? null,
-    last_seen_at: toIsoUtc(row.last_seen_at),
-    is_active: toBool(row.is_active),
-    created_at: toIsoUtc(row.created_at),
-    updated_at: toIsoUtc(row.updated_at),
-  };
-  return base;
+export const DEVICE_COLUMNS = `id, user_id, device_code, name, battery_level, firmware_version,
+  active_activity_code, applied_config_version, profile_id, paired_at, last_seen_at, is_active,
+  created_at, updated_at`;
+
+// is_connected saklanmaz: son görülme 60 sn içindeyse true.
+export const isConnected = (lastSeenAt, now = Date.now()) => {
+  const iso = toIsoUtc(lastSeenAt);
+  return iso !== null && now - new Date(iso).getTime() <= TIME_RULES.DEVICE_CONNECTED_WINDOW_MS;
+};
+
+export const formatDevice = (row) => ({
+  id: toStringId(row.id),
+  user_id: toStringId(row.user_id),
+  device_code: row.device_code,
+  name: row.name,
+  profile_id: toStringId(row.profile_id),
+  paired_at: toIsoUtc(row.paired_at),
+  battery_level: toNum(row.battery_level),
+  firmware_version: row.firmware_version ?? null,
+  active_activity_code: row.active_activity_code ?? null,
+  applied_config_version: toNum(row.applied_config_version),
+  last_seen_at: toIsoUtc(row.last_seen_at),
+  is_connected: isConnected(row.last_seen_at),
+  is_active: toBool(row.is_active),
+  created_at: toIsoUtc(row.created_at),
+  updated_at: toIsoUtc(row.updated_at),
+});
+
+export const getDeviceRow = async (conn, deviceId) => {
+  const [rows] = await conn.execute(`SELECT ${DEVICE_COLUMNS} FROM devices WHERE id = ? LIMIT 1`, [deviceId]);
+  return rows[0];
+};
+
+export const readDeviceRegistration = (body) => {
+  const e = new FieldErrors();
+  const code = readString(e, body, 'device_code', { max: 64 });
+  const name = readString(e, body, 'name', { max: 100 });
+  const fw = readString(e, body, 'firmware_version', { max: 50, optional: true });
+  e.throwIfAny('Cihaz bilgileri doğrulanamadı.');
+  return { code, name, fw };
+};
+
+/**
+ * Cihazı kaydeder veya aynı kullanıcının pasif kaydını yeniden aktifleştirir.
+ * device_code yalnızca emekli olmayan (retired_at IS NULL) kayıtlar arasında benzersizdir; başka hesabın
+ * aktif ya da pasif kaydı varsa 409. Çağıran transaction açmış ve users satırını kilitlemiş olmalıdır.
+ */
+export const registerDevice = async (conn, userId, { code, name, fw }) => {
+  const [existing] = await conn.execute(
+    'SELECT id, user_id, is_active FROM devices WHERE active_device_code = ? LIMIT 1 FOR UPDATE',
+    [code]
+  );
+  if (existing.length > 0) {
+    const dev = existing[0];
+    if (String(dev.user_id) !== String(userId)) {
+      throw new AppError('Bu bileklik başka bir hesaba kayıtlı.', HTTP_STATUS.CONFLICT, ERROR_CODES.CONFLICT);
+    }
+    if (Number(dev.is_active) === 1) return { deviceId: dev.id, created: false, reactivated: false };
+    // Aynı kullanıcının pasif cihazı: yeniden aktifleştir (endpoint.md §3.6)
+    await conn.execute(
+      'UPDATE devices SET name = ?, firmware_version = COALESCE(?, firmware_version), is_active = TRUE WHERE id = ?',
+      [name, fw, dev.id]
+    );
+    return { deviceId: dev.id, created: false, reactivated: true };
+  }
+  const [result] = await conn.execute(
+    'INSERT INTO devices (user_id, device_code, name, firmware_version, is_active) VALUES (?, ?, ?, ?, TRUE)',
+    [userId, code, name, fw]
+  );
+  return { deviceId: result.insertId, created: true, reactivated: false };
 };
 
 export class DeviceService {
-  static async addDevice(userId, { device_code, name, firmware_version }) {
-    const cleanCode = typeof device_code === 'string' ? device_code.trim() : '';
-    const cleanName = typeof name === 'string' ? name.trim() : '';
-    const cleanFw =
-      typeof firmware_version === 'string' && firmware_version.trim()
-        ? firmware_version.trim()
-        : null;
-
-    if (!cleanCode || cleanCode.length > 64) {
-      throw new AppError(
-        'Geçerli bir device_code (1-64 karakter) zorunludur.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-
-    if (!cleanName || cleanName.length > 100) {
-      throw new AppError(
-        'Geçerli bir cihaz adı (name, 1-100 karakter) zorunludur.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-
-    if (cleanFw && cleanFw.length > 50) {
-      throw new AppError(
-        'firmware_version en fazla 50 karakter olabilir.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-
-    const [existing] = await pool.execute(
-      'SELECT id FROM devices WHERE device_code = ? LIMIT 1',
-      [cleanCode]
-    );
-
-    if (existing.length > 0) {
-      throw new AppError(
-        'Bu device_code ile kayıtlı bir cihaz zaten var.',
-        HTTP_STATUS.CONFLICT,
-        ERROR_CODES.CONFLICT
-      );
-    }
-
-    const plainDeviceKey = crypto.randomBytes(24).toString('hex');
-    const deviceKeyHash = await hashPassword(plainDeviceKey);
-
-    const [result] = await pool.execute(
-      `INSERT INTO devices (user_id, device_code, name, device_key_hash, firmware_version, is_active)
-       VALUES (?, ?, ?, ?, ?, FALSE)`,
-      [userId, cleanCode, cleanName, deviceKeyHash, cleanFw]
-    );
-
-    const [rows] = await pool.execute(
-      `SELECT id, user_id, device_code, name, battery_level, firmware_version, last_seen_at, is_active, created_at, updated_at
-       FROM devices WHERE id = ? LIMIT 1`,
-      [result.insertId]
-    );
-
-    return {
-      device: formatDevice(rows[0], true),
-      device_key: plainDeviceKey,
-    };
+  static async addDevice(userId, body) {
+    const reg = readDeviceRegistration(body);
+    return withTransaction(async (conn) => {
+      await lockUserRow(conn, userId);
+      const r = await registerDevice(conn, userId, reg);
+      if (!r.created && !r.reactivated) {
+        throw new AppError('Bu device_code ile kayıtlı bir cihaz zaten var.', HTTP_STATUS.CONFLICT, ERROR_CODES.CONFLICT);
+      }
+      return { created: r.created, device: formatDevice(await getDeviceRow(conn, r.deviceId)) };
+    });
   }
 
-  static async getUserDevices(userId) {
+  static async getUserDevices(userId, { includeInactive = false } = {}) {
     const [rows] = await pool.execute(
-      `SELECT id, user_id, device_code, name, battery_level, firmware_version, last_seen_at, is_active, created_at, updated_at
-       FROM devices
-       WHERE user_id = ?
+      `SELECT ${DEVICE_COLUMNS} FROM devices
+       WHERE user_id = ? AND retired_at IS NULL ${includeInactive ? '' : 'AND is_active = TRUE'}
        ORDER BY created_at DESC, id DESC`,
       [userId]
     );
+    return { devices: rows.map(formatDevice) };
+  }
 
+  // Pasifleştirme: bileklik profilden ayrılır, bekleyen devir iptal edilir; kayıt ve geçmiş korunur.
+  static async deactivateDevice(userId, deviceId) {
+    if (!isIdString(deviceId)) {
+      throw new AppError('Geçersiz cihaz kimliği.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
+    }
+    const row = await withTransaction(async (conn) => {
+      await lockUserRow(conn, userId);
+      const [rows] = await conn.execute(
+        'SELECT id FROM devices WHERE id = ? AND user_id = ? AND is_active = TRUE AND retired_at IS NULL FOR UPDATE',
+        [deviceId, userId]
+      );
+      if (rows.length === 0) throw new AppError('Cihaz bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
+      await unassignDevice(conn, deviceId, 'device_deactivated');
+      await cancelPendingTransfers(conn, deviceId);
+      await conn.execute('UPDATE devices SET is_active = FALSE WHERE id = ?', [deviceId]);
+      return getDeviceRow(conn, deviceId);
+    });
     return {
-      devices: rows.map((row) => formatDevice(row, false)),
+      id: toStringId(row.id),
+      is_active: toBool(row.is_active),
+      created_at: toIsoUtc(row.created_at),
+      updated_at: toIsoUtc(row.updated_at),
     };
   }
 
-  static async heartbeat(deviceId, { battery_level, firmware_version }) {
-    let batteryVal = null;
-    if (battery_level !== undefined && battery_level !== null) {
-      const parsed = Number(battery_level);
-      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
-        throw new AppError(
-          'battery_level 0 ile 100 arasında bir tam sayı olmalıdır.',
-          HTTP_STATUS.UNPROCESSABLE_ENTITY,
-          ERROR_CODES.VALIDATION_ERROR
-        );
-      }
-      batteryVal = parsed;
+  // Tüm alanlar opsiyonel; gönderilmeyen alan değişmez (endpoint.md §3.7).
+  static async heartbeat(device, body = {}) {
+    const e = new FieldErrors();
+    const has = (k) => Object.prototype.hasOwnProperty.call(body, k);
+    const sets = [];
+    const params = [];
+
+    if (has('firmware_version')) {
+      const fw = readString(e, body, 'firmware_version', { max: 50, optional: true });
+      sets.push('firmware_version = ?');
+      params.push(fw ?? null);
     }
-
-    let fwVal = null;
-    if (firmware_version !== undefined && firmware_version !== null) {
-      const trimmed = String(firmware_version).trim();
-      if (trimmed.length > 50) {
-        throw new AppError(
-          'firmware_version en fazla 50 karakter olabilir.',
-          HTTP_STATUS.UNPROCESSABLE_ENTITY,
-          ERROR_CODES.VALIDATION_ERROR
-        );
-      }
-      fwVal = trimmed || null;
+    if (has('battery_level')) {
+      const bl = body.battery_level === null ? null : readNumber(e, body, 'battery_level', { min: 0, max: 100, integer: true });
+      sets.push('battery_level = ?');
+      params.push(bl ?? null);
     }
+    if (has('active_activity_code')) {
+      const ac = readActivityCode(e, body, 'active_activity_code', { optional: true });
+      sets.push('active_activity_code = ?');
+      params.push(ac ?? null);
+    }
+    if (has('applied_config_version')) {
+      const cv =
+        body.applied_config_version === null
+          ? null
+          : readNumber(e, body, 'applied_config_version', { min: 1, max: MAX_CONFIG_VERSION, integer: true });
+      sets.push('applied_config_version = ?');
+      params.push(cv ?? null);
+    }
+    e.throwIfAny('Cihaz durumu doğrulanamadı.');
 
-    await pool.execute(
-      `UPDATE devices
-       SET battery_level = COALESCE(?, battery_level),
-           firmware_version = COALESCE(?, firmware_version),
-           is_active = TRUE,
-           last_seen_at = UTC_TIMESTAMP()
-       WHERE id = ?`,
-      [batteryVal, fwVal, deviceId]
-    );
+    sets.push('last_seen_at = UTC_TIMESTAMP()');
+    const row = await withTransaction(async (conn) => {
+      await lockUserRow(conn, device.user_id);
+      const [res] = await conn.execute(
+        `UPDATE devices SET ${sets.join(', ')} WHERE id = ? AND user_id = ? AND is_active = TRUE AND retired_at IS NULL`,
+        [...params, device.id, device.user_id]
+      );
+      if (res.affectedRows === 0) {
+        throw new AppError('Cihaz bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
+      }
+      return getDeviceRow(conn, device.id);
+    });
 
-    const [rows] = await pool.execute(
-      `SELECT id, battery_level, firmware_version, is_active, last_seen_at, created_at, updated_at
-       FROM devices WHERE id = ? LIMIT 1`,
-      [deviceId]
-    );
+    const userVersion = await ThresholdService.getConfigVersion(device.user_id);
+    const applied = toNum(row.applied_config_version);
 
-    const row = rows[0];
     return {
       device_id: toStringId(row.id),
       battery_level: toNum(row.battery_level),
       firmware_version: row.firmware_version ?? null,
-      is_active: toBool(row.is_active),
+      active_activity_code: row.active_activity_code ?? null,
+      applied_config_version: applied,
+      config_up_to_date: applied !== null && applied === userVersion,
       last_seen_at: toIsoUtc(row.last_seen_at),
+      is_connected: isConnected(row.last_seen_at),
       created_at: toIsoUtc(row.created_at),
       updated_at: toIsoUtc(row.updated_at),
     };

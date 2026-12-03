@@ -1,122 +1,240 @@
 import pool from '../config/db.js';
+import { withTransaction } from '../utils/db.js';
 import { AppError } from '../middlewares/error.middleware.js';
-import { ERROR_CODES, HTTP_STATUS } from '../constants/index.js';
+import {
+  ACTIVITY_CODES,
+  DEFAULT_FALL_THRESHOLD,
+  DEFAULT_THRESHOLDS,
+  ERROR_CODES,
+  HTTP_STATUS,
+} from '../constants/index.js';
 import { toBool, toIsoUtc, toNum, toStringId } from '../utils/apiResponse.js';
+import { FieldErrors, readBoolean, readNumber } from '../utils/validation.js';
+
+const THRESHOLD_FIELDS = Object.keys(DEFAULT_THRESHOLDS);
+const FALL_FIELDS = Object.keys(DEFAULT_FALL_THRESHOLD);
 
 export const formatThreshold = (row) => ({
   user_id: toStringId(row.user_id),
-  min_heart_rate_bpm: toNum(row.min_heart_rate_bpm),
-  max_heart_rate_bpm: toNum(row.max_heart_rate_bpm),
-  min_spo2_percent: toNum(row.min_spo2_percent),
-  fall_impact_threshold_g: toNum(row.fall_impact_threshold_g),
-  stress_threshold: toNum(row.stress_threshold),
+  hr_critical_low_bpm: toNum(row.hr_critical_low_bpm),
+  hr_warning_low_bpm: toNum(row.hr_warning_low_bpm),
+  hr_warning_high_bpm: toNum(row.hr_warning_high_bpm),
+  hr_critical_high_bpm: toNum(row.hr_critical_high_bpm),
+  spo2_critical_low_percent: toNum(row.spo2_critical_low_percent),
+  spo2_warning_low_percent: toNum(row.spo2_warning_low_percent),
+  gsr_warning_delta_pct: toNum(row.gsr_warning_delta_pct),
+  gsr_high_delta_pct: toNum(row.gsr_high_delta_pct),
   is_enabled: toBool(row.is_enabled),
+  config_version: toNum(row.config_version),
   created_at: toIsoUtc(row.created_at),
   updated_at: toIsoUtc(row.updated_at),
 });
 
-const parseOptionalPositiveNumber = (val, fieldName) => {
-  if (val === null || val === undefined) return null;
-  const num = Number(val);
-  if (!Number.isFinite(num) || num <= 0) {
-    throw new AppError(
-      `${fieldName} 0'dan büyük bir sayı olmalıdır.`,
-      HTTP_STATUS.UNPROCESSABLE_ENTITY,
-      ERROR_CODES.VALIDATION_ERROR
-    );
+export const formatFallThreshold = (row, { withVersion = false } = {}) => ({
+  activity_code: row.activity_code,
+  freefall_threshold_mps2: toNum(row.freefall_threshold_mps2),
+  impact_threshold_mps2: toNum(row.impact_threshold_mps2),
+  still_std_threshold_mps2: toNum(row.still_std_threshold_mps2),
+  still_duration_ms: toNum(row.still_duration_ms),
+  ...(withVersion ? { config_version: toNum(row.config_version) } : {}),
+  created_at: toIsoUtc(row.created_at),
+  updated_at: toIsoUtc(row.updated_at),
+});
+
+// Firmware validConfig() ile aynı aralıklar (esp32_project/src/main.cpp)
+const validateThresholdBody = (body) => {
+  const e = new FieldErrors();
+  const cl = readNumber(e, body, 'hr_critical_low_bpm', { min: 30, max: 220 });
+  const wl = readNumber(e, body, 'hr_warning_low_bpm', { min: 35, max: 220 });
+  const wh = readNumber(e, body, 'hr_warning_high_bpm', { min: 35, max: 180 });
+  const ch = readNumber(e, body, 'hr_critical_high_bpm', { min: 35, max: 220 });
+  const scl = readNumber(e, body, 'spo2_critical_low_percent', { min: 70, max: 100 });
+  const swl = readNumber(e, body, 'spo2_warning_low_percent', { min: 70, max: 100 });
+  const gw = readNumber(e, body, 'gsr_warning_delta_pct', { min: 1, max: 999 });
+  const gh = readNumber(e, body, 'gsr_high_delta_pct', { min: 1, max: 999 });
+  const isEnabled = readBoolean(e, body, 'is_enabled');
+
+  if (![cl, wl, wh, ch].includes(undefined) && !(cl < wl && wl < wh && wh < ch)) {
+    e.add('hr_*', 'Sıra hr_critical_low < hr_warning_low < hr_warning_high < hr_critical_high olmalıdır.');
   }
-  return num;
+  if (scl !== undefined && swl !== undefined && !(scl < swl)) {
+    e.add('spo2_*', 'spo2_critical_low_percent < spo2_warning_low_percent olmalıdır.');
+  }
+  if (gw !== undefined && gh !== undefined && !(gw < gh)) {
+    e.add('gsr_*', 'gsr_warning_delta_pct < gsr_high_delta_pct olmalıdır.');
+  }
+  e.throwIfAny('Eşik değerleri doğrulanamadı.');
+  return {
+    hr_critical_low_bpm: cl,
+    hr_warning_low_bpm: wl,
+    hr_warning_high_bpm: wh,
+    hr_critical_high_bpm: ch,
+    spo2_critical_low_percent: scl,
+    spo2_warning_low_percent: swl,
+    gsr_warning_delta_pct: gw,
+    gsr_high_delta_pct: gh,
+    is_enabled: isEnabled,
+  };
+};
+
+const validateFallBody = (body) => {
+  const e = new FieldErrors();
+  const ff = readNumber(e, body, 'freefall_threshold_mps2', { min: 0.5, max: 5.0 });
+  const imp = readNumber(e, body, 'impact_threshold_mps2', { min: 5.0, max: 60.0 });
+  const still = readNumber(e, body, 'still_std_threshold_mps2', { min: 0.1, max: 5.0 });
+  const ms = readNumber(e, body, 'still_duration_ms', { min: 300, max: 5000, integer: true });
+  if (ff !== undefined && imp !== undefined && !(imp > ff)) {
+    e.add('impact_threshold_mps2', 'impact_threshold_mps2 > freefall_threshold_mps2 olmalıdır.');
+  }
+  e.throwIfAny('Düşme eşiği doğrulanamadı.');
+  return {
+    freefall_threshold_mps2: ff,
+    impact_threshold_mps2: imp,
+    still_std_threshold_mps2: still,
+    still_duration_ms: ms,
+  };
+};
+
+const assertActivityCode = (code) => {
+  if (!ACTIVITY_CODES.includes(code)) {
+    throw new AppError('Aktivite kodu bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
+  }
+};
+
+// Eksik eşik satırlarını firmware varsayılanlarıyla oluşturur. Mevcut satırlara dokunmaz
+// (v1'den taşınan kullanıcıların NULL v2 alanları sessizce doldurulmaz; BACKEND_NOTLARI.md).
+export const ensureUserConfig = async (conn, userId) => {
+  await conn.execute(
+    `INSERT IGNORE INTO thresholds (user_id, ${THRESHOLD_FIELDS.join(', ')}, is_enabled, config_version)
+     VALUES (?, ${THRESHOLD_FIELDS.map(() => '?').join(', ')}, FALSE, 1)`,
+    [userId, ...THRESHOLD_FIELDS.map((f) => DEFAULT_THRESHOLDS[f])]
+  );
+  const [[t]] = await conn.execute('SELECT config_version FROM thresholds WHERE user_id = ?', [userId]);
+  const values = ACTIVITY_CODES.map(() => `(?, ?, ${FALL_FIELDS.map(() => '?').join(', ')}, ?)`).join(', ');
+  const params = ACTIVITY_CODES.flatMap((code) => [
+    userId,
+    code,
+    ...FALL_FIELDS.map((f) => DEFAULT_FALL_THRESHOLD[f]),
+    t.config_version,
+  ]);
+  await conn.execute(
+    `INSERT IGNORE INTO fall_thresholds (user_id, activity_code, ${FALL_FIELDS.join(', ')}, config_version)
+     VALUES ${values}`,
+    params
+  );
+};
+
+
+// Kullanıcı başına tek ayar sürümü: thresholds.config_version. Her PUT bir artırır.
+const bumpConfigVersion = async (conn, userId) => {
+  await conn.execute('UPDATE thresholds SET config_version = config_version + 1 WHERE user_id = ?', [userId]);
+  const [[row]] = await conn.execute('SELECT config_version FROM thresholds WHERE user_id = ?', [userId]);
+  return Number(row.config_version);
 };
 
 export class ThresholdService {
-  static async getThresholds(userId) {
-    const [rows] = await pool.execute(
-      `SELECT user_id, min_heart_rate_bpm, max_heart_rate_bpm, min_spo2_percent,
-              fall_impact_threshold_g, stress_threshold, is_enabled, created_at, updated_at
-       FROM thresholds
-       WHERE user_id = ?
-       LIMIT 1`,
-      [userId]
-    );
-
+  static async getThresholds(userId, { ensure = true } = {}) {
+    if (ensure) await withTransaction((conn) => ensureUserConfig(conn, userId));
+    const [rows] = await pool.execute('SELECT * FROM thresholds WHERE user_id = ? LIMIT 1', [userId]);
     if (rows.length === 0) {
-      throw new AppError(
-        'Kullanıcı için eşik değerleri henüz tanımlanmamış.',
-        HTTP_STATUS.NOT_FOUND,
-        ERROR_CODES.NOT_FOUND
-      );
+      throw new AppError('Eşik değerleri tanımlanmamış.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
     }
-
     return formatThreshold(rows[0]);
   }
 
-  static async upsertThresholds(userId, body) {
-    const minHr = parseOptionalPositiveNumber(body.min_heart_rate_bpm, 'min_heart_rate_bpm');
-    const maxHr = parseOptionalPositiveNumber(body.max_heart_rate_bpm, 'max_heart_rate_bpm');
+  static async getConfigVersion(userId) {
+    const [rows] = await pool.execute('SELECT config_version FROM thresholds WHERE user_id = ?', [userId]);
+    return rows.length ? Number(rows[0].config_version) : null;
+  }
 
-    if (minHr !== null && maxHr !== null && minHr >= maxHr) {
+  // Tam değiştirme: tüm alanlar zorunlu (endpoint.md §6.2).
+  static async putThresholds(userId, body) {
+    const v = validateThresholdBody(body || {});
+    await withTransaction(async (conn) => {
+      await ensureUserConfig(conn, userId);
+      await conn.execute(
+        `UPDATE thresholds SET ${THRESHOLD_FIELDS.map((f) => `${f} = ?`).join(', ')}, is_enabled = ?
+         WHERE user_id = ?`,
+        [...THRESHOLD_FIELDS.map((f) => v[f]), v.is_enabled ? 1 : 0, userId]
+      );
+      await bumpConfigVersion(conn, userId);
+    });
+    return this.getThresholds(userId, { ensure: false });
+  }
+
+  static async listFallThresholds(userId) {
+    await withTransaction((conn) => ensureUserConfig(conn, userId));
+    const [rows] = await pool.execute('SELECT * FROM fall_thresholds WHERE user_id = ?', [userId]);
+    const byCode = new Map(rows.map((r) => [r.activity_code, r]));
+    return {
+      config_version: await this.getConfigVersion(userId),
+      fall_thresholds: ACTIVITY_CODES.filter((c) => byCode.has(c)).map((c) => formatFallThreshold(byCode.get(c))),
+    };
+  }
+
+  static async getFallThreshold(userId, activityCode) {
+    assertActivityCode(activityCode);
+    await withTransaction((conn) => ensureUserConfig(conn, userId));
+    const [rows] = await pool.execute(
+      'SELECT * FROM fall_thresholds WHERE user_id = ? AND activity_code = ? LIMIT 1',
+      [userId, activityCode]
+    );
+    return formatFallThreshold(rows[0], { withVersion: true });
+  }
+
+  static async putFallThreshold(userId, activityCode, body) {
+    assertActivityCode(activityCode);
+    const v = validateFallBody(body || {});
+    await withTransaction(async (conn) => {
+      await ensureUserConfig(conn, userId);
+      const version = await bumpConfigVersion(conn, userId);
+      await conn.execute(
+        `UPDATE fall_thresholds SET ${FALL_FIELDS.map((f) => `${f} = ?`).join(', ')}, config_version = ?
+         WHERE user_id = ? AND activity_code = ?`,
+        [...FALL_FIELDS.map((f) => v[f]), version, userId, activityCode]
+      );
+    });
+    return this.getFallThreshold(userId, activityCode);
+  }
+
+  // Cihaza yazılacak tek ayar seti + BLE komutları (endpoint.md §2.4, §6.5)
+  static async getDeviceConfig(userId, activityCode) {
+    assertActivityCode(activityCode);
+    await withTransaction((conn) => ensureUserConfig(conn, userId));
+    const [[t]] = await pool.execute('SELECT * FROM thresholds WHERE user_id = ?', [userId]);
+    const [[f]] = await pool.execute(
+      'SELECT * FROM fall_thresholds WHERE user_id = ? AND activity_code = ?',
+      [userId, activityCode]
+    );
+
+    const missing = THRESHOLD_FIELDS.filter((k) => t[k] === null);
+    if (missing.length > 0) {
       throw new AppError(
-        'min_heart_rate_bpm, max_heart_rate_bpm değerinden küçük olmalıdır.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
+        'Fizyolojik eşikler eksik; önce PUT /me/thresholds ile tüm alanları tanımlayın.',
+        HTTP_STATUS.CONFLICT,
+        ERROR_CODES.CONFLICT,
+        missing.map((field) => ({ field, reason: 'Tanımlı değil.' }))
       );
     }
 
-    let minSpo2 = null;
-    if (body.min_spo2_percent !== null && body.min_spo2_percent !== undefined) {
-      const spo2 = Number(body.min_spo2_percent);
-      if (!Number.isFinite(spo2) || spo2 < 0 || spo2 > 100) {
-        throw new AppError(
-          'min_spo2_percent 0 ile 100 arasında olmalıdır.',
-          HTTP_STATUS.UNPROCESSABLE_ENTITY,
-          ERROR_CODES.VALIDATION_ERROR
-        );
-      }
-      minSpo2 = spo2;
-    }
+    const n = (x) => String(Number(x));
+    const mps2 = (x) => (Number.isInteger(Number(x)) ? Number(x).toFixed(1) : String(Number(x)));
+    const activityId = ACTIVITY_CODES.indexOf(activityCode);
 
-    const fallImpact = parseOptionalPositiveNumber(
-      body.fall_impact_threshold_g,
-      'fall_impact_threshold_g'
-    );
-
-    let stressThreshold = null;
-    if (body.stress_threshold !== null && body.stress_threshold !== undefined) {
-      const stress = Number(body.stress_threshold);
-      if (!Number.isFinite(stress) || stress < 0) {
-        throw new AppError(
-          'stress_threshold geçerli bir pozitif sayı olmalıdır.',
-          HTTP_STATUS.UNPROCESSABLE_ENTITY,
-          ERROR_CODES.VALIDATION_ERROR
-        );
-      }
-      stressThreshold = stress;
-    }
-
-    if (body.is_enabled !== undefined && typeof body.is_enabled !== 'boolean') {
-      throw new AppError(
-        'is_enabled boolean (true/false) olmalıdır.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
-    }
-    const isEnabled = body.is_enabled ?? false;
-
-    await pool.execute(
-      `INSERT INTO thresholds (
-         user_id, min_heart_rate_bpm, max_heart_rate_bpm, min_spo2_percent,
-         fall_impact_threshold_g, stress_threshold, is_enabled
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE
-         min_heart_rate_bpm = VALUES(min_heart_rate_bpm),
-         max_heart_rate_bpm = VALUES(max_heart_rate_bpm),
-         min_spo2_percent = VALUES(min_spo2_percent),
-         fall_impact_threshold_g = VALUES(fall_impact_threshold_g),
-         stress_threshold = VALUES(stress_threshold),
-         is_enabled = VALUES(is_enabled)`,
-      [userId, minHr, maxHr, minSpo2, fallImpact, stressThreshold, isEnabled ? 1 : 0]
-    );
-
-    return this.getThresholds(userId);
+    return {
+      activity_code: activityCode,
+      activity_id: activityId,
+      config_version: Number(t.config_version),
+      ble_commands: [
+        'BEGIN',
+        `ACT,${activityId}`,
+        `HR,${n(t.hr_critical_low_bpm)},${n(t.hr_warning_low_bpm)},${n(t.hr_warning_high_bpm)},${n(t.hr_critical_high_bpm)}`,
+        `O2,${n(t.spo2_critical_low_percent)},${n(t.spo2_warning_low_percent)}`,
+        `GS,${n(t.gsr_warning_delta_pct)},${n(t.gsr_high_delta_pct)}`,
+        `F1,${mps2(f.freefall_threshold_mps2)},${mps2(f.impact_threshold_mps2)}`,
+        `F2,${mps2(f.still_std_threshold_mps2)},${n(f.still_duration_ms)}`,
+        'COMMIT',
+      ],
+    };
   }
 }

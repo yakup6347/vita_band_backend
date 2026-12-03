@@ -1,3 +1,6 @@
+-- V2: only empty isolated fixture database, after schema.sql.
+-- New thresholds remain NULL; is_enabled=0; fall_thresholds stays empty.
+-- New telemetry columns are NULL/defaults for historical samples.
 -- TEST DATA ONLY. Run once after schema.sql in an empty, isolated test database.
 -- Keep notification workers OFF. Accounts, wearable and push endpoint are inactive.
 SET NAMES utf8mb4;

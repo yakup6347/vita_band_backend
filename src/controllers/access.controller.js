@@ -5,7 +5,7 @@ import { HTTP_STATUS } from '../constants/index.js';
 export class AccessController {
   static async requestAccess(req, res, next) {
     try {
-      const data = await AccessService.requestAccess(req.params.id, req.body || {});
+      const data = await AccessService.requestAccess(req.user.id, req.body || {});
       return sendSuccess(res, data, 'Erişim isteği gönderildi.', HTTP_STATUS.CREATED);
     } catch (error) {
       return next(error);
