@@ -5,7 +5,7 @@ import { isIdString, toBool, toIsoUtc, toNum, toStringId } from '../utils/apiRes
 import { withTransaction } from '../utils/db.js';
 import { FieldErrors, readActivityCode, readNumber, readString } from '../utils/validation.js';
 import { cancelPendingTransfers, lockUserRow, unassignDevice } from './assignment.helpers.js';
-import { ThresholdService } from './threshold.service.js';
+import { deviceSyncState } from './profile-config.service.js';
 
 export const DEVICE_COLUMNS = `id, user_id, device_code, name, battery_level, firmware_version,
   active_activity_code, applied_config_version, profile_id, paired_at, last_seen_at, is_active,
@@ -154,8 +154,8 @@ export class DeviceService {
         body.applied_config_version === null
           ? null
           : readNumber(e, body, 'applied_config_version', { min: 1, max: MAX_CONFIG_VERSION, integer: true });
-      sets.push('applied_config_version = ?');
-      params.push(cv ?? null);
+      // Eski istemci alanı doğrulanır; yalnız CFG_OK kayıtlı uygulama sürümünü değiştirebilir.
+      void cv;
     }
     e.throwIfAny('Cihaz durumu doğrulanamadı.');
 
@@ -169,10 +169,13 @@ export class DeviceService {
       if (res.affectedRows === 0) {
         throw new AppError('Cihaz bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
       }
-      return getDeviceRow(conn, device.id);
+      // Onaydan sonra farklı/ bilinmeyen aktivite bildirilirse eski onay tekrar dirilmez.
+      if (has('active_activity_code')) await conn.execute(`DELETE s FROM device_config_sync s JOIN devices d ON d.id = s.device_id
+        WHERE s.device_id = ? AND s.status = 'CFG_OK' AND NOT (s.activity_code <=> d.active_activity_code)`,[device.id]);
+      const current = await getDeviceRow(conn,device.id);
+      return {...current,config_up_to_date:await deviceSyncState(conn,current)};
     });
 
-    const userVersion = await ThresholdService.getConfigVersion(device.user_id);
     const applied = toNum(row.applied_config_version);
 
     return {
@@ -181,7 +184,7 @@ export class DeviceService {
       firmware_version: row.firmware_version ?? null,
       active_activity_code: row.active_activity_code ?? null,
       applied_config_version: applied,
-      config_up_to_date: applied !== null && applied === userVersion,
+      config_up_to_date: row.config_up_to_date,
       last_seen_at: toIsoUtc(row.last_seen_at),
       is_connected: isConnected(row.last_seen_at),
       created_at: toIsoUtc(row.created_at),

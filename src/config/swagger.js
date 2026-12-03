@@ -1,4 +1,4 @@
-// OpenAPI 3.0 tanımı. Ayrıntılı alan kuralları ve örnekler için endpoint.md (v1.7) esas alınır.
+// OpenAPI 3.0 tanımı. Ayrıntılı alan kuralları ve örnekler için endpoint.md (v1.12) esas alınır.
 import { ACTIVITY_CODES } from '../constants/index.js';
 
 const bearer = [{ bearerAuth: [] }];
@@ -28,6 +28,14 @@ const measurementItemExample = {
   gsr_baseline_valid: true,
   fall_candidate: false,
   severity_level: 0,
+  fall_detected: false,
+  impact_g: 1.25,
+  gsr_raw: 1500,
+  gsr_valid: true,
+  stress_index: 22.5,
+  stress_valid: true,
+  movement: 'walk',
+  wear_detected: true,
 };
 
 // [method, path, tag, summary, { params, body, status, auth }]
@@ -62,6 +70,14 @@ const ENDPOINTS = [
           gsr_change: 12,
           fall_candidate: 0,
           level: 1,
+          fall_detected: 0,
+          impact_g: 1.25,
+          gsr_raw: 1500,
+          gsr_valid: 1,
+          stress_index: 22.5,
+          stress_valid: 1,
+          movement: 'walk',
+          wear_detected: 1,
         },
       ],
     },
@@ -86,13 +102,15 @@ const ENDPOINTS = [
   ['post', '/me/contacts', 'Acil kişi', 'Acil kişi ekle', { status: 201, body: { linked_user_id: null, full_name: 'Ahmet Yılmaz', phone_number: '+905551112233', priority: 1 } }],
   ['delete', '/me/contacts/{contactId}', 'Acil kişi', 'Acil kişiyi pasifleştir', { params: [pathParam('contactId', 'Kişi kimliği')] }],
 
-  ['post', '/me/access', 'Erişim izni', 'Yakına erişim daveti gönder', { status: 201, body: { viewer_id: '2' } }],
+  ['post', '/me/access', 'Erişim izni', 'Yakına erişim daveti gönder', { status: 201, body: { viewer_id: '2', profile_id: '12' } }],
   ['get', '/me/access', 'Erişim izni', 'Gelen/giden izinler'],
   ['put', '/me/access/{id}', 'Erişim izni', 'Daveti kabul et / reddet', { params: [pathParam('id', 'İzin kimliği')], body: { action: 'accept' } }],
   ['delete', '/me/access/{id}', 'Erişim izni', 'İzni iptal et', { params: [pathParam('id', 'İzin kimliği')] }],
 
   ['post', '/me/push-tokens', 'Bildirim', 'Push token kaydet', { status: 201, body: { provider: 'fcm', platform: 'android', installation_id: 'APP-INSTALLATION-001', token: 'FCM_DEVICE_TOKEN' } }],
   ['delete', '/me/push-tokens/{id}', 'Bildirim', 'Push token pasifleştir', { params: [pathParam('id', 'Token kimliği')] }],
+  ['get', '/me/notification-preferences', 'Bildirim', 'Kendi bildirim tercihlerini getir'],
+  ['put', '/me/notification-preferences', 'Bildirim', 'Yedi boolean tercihi güncelle; kapatılan kuyruk iptal edilir', { body: {"push_enabled": true, "sos_enabled": true, "fall_enabled": true, "critical_enabled": true, "warning_enabled": false, "sound_enabled": true, "vibration_enabled": true} }],
   ['get', '/me/notifications', 'Bildirim', 'Bildirimleri listele', { params: pagination }],
   ['put', '/me/notifications/{id}/read', 'Bildirim', 'Okundu işaretle', { params: [pathParam('id', 'Bildirim kimliği')], body: {} }],
 
@@ -114,7 +132,36 @@ const ENDPOINTS = [
   ['get', '/users/{id}/summary', 'Yakın erişimi', 'Sağlık özeti', { params: [pathParam('id', 'Veri sahibinin kullanıcı kimliği')] }],
   ['get', '/users/{id}/thresholds', 'Yakın erişimi', 'Eşikler (salt okuma)', { params: [pathParam('id', 'Veri sahibinin kullanıcı kimliği')] }],
   ['get', '/users/{id}/events', 'Yakın erişimi', 'Olaylar', { params: [pathParam('id', 'Veri sahibinin kullanıcı kimliği'), ...pagination] }],
+  ['get', '/profiles/{profileId}/measurements/latest', 'Profil', 'İzinli profilin son ölçümü ve son geçerli değerleri', { params: [pathParam('profileId', 'Profil kimliği')] }],
+  ['get', '/profiles/{profileId}/measurements', 'Profil', 'İzinli profilin ölçüm geçmişi', { params: [pathParam('profileId', 'Profil kimliği'), ...pagination, query('start_date', { type: 'string', format: 'date-time' }), query('end_date', { type: 'string', format: 'date-time' }), query('device_id', { type: 'string' })] }],
+  ['get', '/profiles/{profileId}/summary', 'Profil', 'İzinli profilin sağlık özeti', { params: [pathParam('profileId', 'Profil kimliği')] }],
+  ['post', '/profiles/{profileId}/access', 'Erişim', 'Profil için takip daveti gönder', { status: 201, params: [pathParam('profileId', 'Profil kimliği')], body: { viewer_id: '2' } }],
+  ['get', '/profiles/{profileId}/thresholds', 'Profil eşikleri', 'İzinli profilin fizyolojik/düşme eşikleri ve CFG durumu', { params: [pathParam('profileId', 'Profil kimliği')] }],
+  ['put', '/profiles/{profileId}/thresholds', 'Profil eşikleri', 'Profil eşiklerini ve seçili aktiviteyi tam değiştir', { params: [pathParam('profileId', 'Profil kimliği')], body: {"hr_critical_low_bpm": 50, "hr_warning_low_bpm": 60, "hr_warning_high_bpm": 100, "hr_critical_high_bpm": 120, "spo2_critical_low_percent": 91, "spo2_warning_low_percent": 95, "gsr_warning_delta_pct": 10, "gsr_high_delta_pct": 20, "is_enabled": true, "activity_id": 0, "fall_thresholds": {"freefall_threshold_mps2": 3, "impact_threshold_mps2": 18, "still_std_threshold_mps2": 1.4, "still_duration_ms": 1000}} }],
+  ['get', '/profiles/{profileId}/device-config', 'Profil eşikleri', 'Sahibi için seçili aktivitenin BLE komutları', { params: [pathParam('profileId', 'Profil kimliği')] }],
+  ['post', '/profiles/{profileId}/thresholds/sync', 'Profil eşikleri', 'CFG_READY başlat; dönen sync_id ile CFG_OK/CFG_ERR bildir (5 dakika)', { params: [pathParam('profileId', 'Profil kimliği')], body: { device_id: '5', config_version: 1, status: 'CFG_READY' } }],
+  ['get', '/events/{eventId}', 'Olay', 'Sahip veya profil izniyle olay detayı', { params: [pathParam('eventId', 'Olay kimliği')] }],
+  ['get', '/profiles/{profileId}/events', 'Olay', 'İzinli profilin olay geçmişi', { params: [pathParam('profileId', 'Profil kimliği'), ...pagination] }],
+  ['post', '/users/{id}/access', 'Erişim izni', 'Kendi hesabından seçilen profiller için takip daveti (id: veri sahibi)', { status: 201, params: [pathParam('id','Token sahibi veri sahibinin kimliği')], body: { viewer_id: '2', profile_ids: ['12','13'] } }],
+  ['put', '/access/{id}', 'Erişim izni', 'Yalnız davet alıcısı kabul/reddeder (/me/access uyum yolu)', { params: [pathParam('id','Erişim izni kimliği')], body: { action: 'accept' } }],
+  ['delete', '/access/{id}', 'Erişim izni', 'Sahip veya ilgili takipçi izni iptal eder (/me/access uyum yolu)', { params: [pathParam('id','Erişim izni kimliği')] }],
 ];
+
+for (const entry of ENDPOINTS) {
+  if (/^\/me\/(thresholds|fall-thresholds|device-config)(\/|$)/.test(entry[1]) || entry[1] === '/users/{id}/thresholds') {
+    entry[4] ??= {};
+    entry[4].params = [...(entry[4].params || []),query('profile_id',{type:'string'},'Tek erişilebilir profilde opsiyonel; birden fazla profilde zorunlu.')];
+  }
+}
+
+for (const entry of ENDPOINTS) {
+  if (entry[0] === 'get' && ['/me/events','/users/{id}/events','/profiles/{profileId}/events'].includes(entry[1])) {
+    entry[4] ??= {};
+    const existing = entry[4].params || [];
+    const extra = [query('status',{type:'string',enum:['pending','cancelled','escalated','resolved']}),query('event_type',{type:'string',enum:['fall','manual_sos','high_heart_rate','low_heart_rate','low_spo2','high_stress']}),query('severity',{type:'string',enum:['warning','critical']}),query('start_date',{type:'string'},'YYYY-MM-DD veya saat dilimli ISO 8601'),query('end_date',{type:'string'},'Dahil üst tarih sınırı')];
+    entry[4].params = [...existing,...extra.filter(p=>!existing.some(e=>e.name===p.name))];
+  }
+}
 
 const paths = {};
 for (const [method, path, tag, summary, opts = {}] of ENDPOINTS) {
@@ -156,6 +203,10 @@ for (const [method, path, tag, summary, opts = {}] of ENDPOINTS) {
       500: err,
     },
   };
+  if (method === 'post' && ['/me/access','/users/{id}/access'].includes(path)) {
+    op.description = 'viewer_id + profile_id veya 1-5 farklı profile_ids. Çoklu seçim atomiktir; mevcut pending/accepted korunur. Tümü değişmeden kalırsa 200; yeni/yeniden davet varsa 201. Seçim dışı eski izinler DELETE olmadan iptal edilmez.';
+    op.responses[200] = ok('Toplu seçimde bütün izinler zaten pending/accepted');
+  }
   paths[`/api/v1${path}`] = { ...(paths[`/api/v1${path}`] || {}), [method]: op };
 }
 
@@ -163,12 +214,12 @@ export const swaggerSpec = {
   openapi: '3.0.3',
   info: {
     title: 'ÜLGEN IoT Akıllı Sağlık Bilekliği Backend API',
-    version: '1.7.0',
+    version: '1.12.0',
     description:
       'ESP32 → BLE → Flutter → Node.js API → MySQL. Tüm istekler kullanıcı JWT\'si ile yapılır; ' +
-      'sahip işlemleri /me, /profiles, /devices ve /measurements/batch (yalnızca role=monitored), ' +
-      'yakın (viewer) erişimi /users/{id} altındadır. ' +
-      'Erişim token\'ı süresi dolunca /auth/refresh kullanılır. Alan kuralları: endpoint.md v1.7.',
+      'yazma işlemleri yalnızca role=monitored ve veri sahibi için; profil okumaları kabul edilmiş profil izniyle de yapılabilir. ' +
+      'Yakın erişimi /profiles/{profileId} veya izinli profillerin birleşimi /users/{id} altındadır. ' +
+      'Erişim token\'ı süresi dolunca /auth/refresh kullanılır. Alan kuralları: endpoint.md v1.12.',
   },
   servers: [{ url: '/', description: 'Bu sunucu' }],
   components: {

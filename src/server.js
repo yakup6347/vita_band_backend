@@ -1,3 +1,4 @@
+import { startPushWorker,stopPushWorker } from './workers/push.worker.js';
 import app from './app.js';
 import { env } from './config/env.js';
 import { testDatabaseConnection, pool } from './config/db.js';
@@ -11,6 +12,7 @@ const startServer = async () => {
   }
 
   startEventWorker();
+  startPushWorker();
   startPhotoCleanup();
 
   const server = app.listen(env.PORT, () => {
@@ -28,6 +30,7 @@ const startServer = async () => {
   const shutdown = async (signal) => {
     console.log(`\n🛑 ${signal} sinyali alındı. Sunucu kapatılıyor...`);
     stopEventWorker();
+    stopPushWorker();
     stopPhotoCleanup();
     server.close(async () => {
       await pool.end();

@@ -20,11 +20,21 @@ export class EventController {
 
   static async list(req, res, next) {
     try {
-      const data = await EventService.listUserEvents(targetUserId(req), req.query || {});
+      const data = await EventService.listUserEvents(targetUserId(req), req.query || {}, { viewerId: req.user.id });
       return sendSuccess(res, data, 'Acil durum kayıtları getirildi.');
     } catch (error) {
       return next(error);
     }
+  }
+
+  static async detail(req,res,next) {
+    try { return sendSuccess(res,await EventService.detail(req.user.id,req.params.eventId),'Olay detayı getirildi.'); }
+    catch (err) { next(err); }
+  }
+
+  static async profileList(req,res,next) {
+    try { return sendSuccess(res,await EventService.profileEvents(req.user.id,req.params.profileId,req.query || {}),'Profil olayları getirildi.'); }
+    catch (err) { next(err); }
   }
 
   static async update(req, res, next) {

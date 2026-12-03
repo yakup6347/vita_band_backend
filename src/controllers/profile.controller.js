@@ -27,7 +27,7 @@ export const ProfileController = {
       res.set({
         'Content-Type': contentType,
         'Content-Length': String(buffer.length),
-        'Cache-Control': 'private, max-age=300',
+        'Cache-Control': 'private, no-store',
         'Content-Disposition': 'inline',
         'X-Content-Type-Options': 'nosniff',
         'Content-Security-Policy': "default-src 'none'; sandbox",

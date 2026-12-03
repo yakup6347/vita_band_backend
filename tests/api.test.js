@@ -1,6 +1,9 @@
-// ÜLGEN API v1.7 entegrasyon testleri.
+// ÜLGEN API v1.12 entegrasyon testleri.
 // UYARI: Başlangıçta bağlandığı veritabanındaki TÜM kayıtları siler. Yalnızca ayrı bir test veritabanında çalıştırın.
 import assert from 'node:assert/strict';
+import { processQueuedPushNotifications } from '../src/workers/push.worker.js';
+import { DEFAULT_NOTIFICATION_PREFERENCES } from '../src/services/notification.policy.js';
+import { invalidateTokenSnapshot } from '../src/services/pushToken.service.js';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import app from '../src/app.js';
@@ -34,10 +37,18 @@ const cleanDatabase = async () => {
     throw new Error(`Testler yalnızca adında "test" geçen bir veritabanında çalışır (şu an: ${env.DB.database}).`);
   }
   for (const t of [
+    'push_attempts',
+    'push_deliveries',
     'notifications',
+    'notification_preferences',
     'push_tokens',
     'contacts',
+    'event_ingestions',
+    'event_conditions',
     'events',
+    'device_config_sync',
+    'profile_fall_thresholds',
+    'profile_thresholds',
     'fall_thresholds',
     'thresholds',
     'access_permissions',
@@ -112,7 +123,7 @@ const runTests = async () => {
     await check('Health, Swagger ve 404 formatı', async () => {
       const h = await api('/health');
       assert.equal(h.status, 200);
-      assert.equal(h.json.data.version, '1.7.0');
+      assert.equal(h.json.data.version, '1.12.0');
 
       const origin = baseUrl.replace('/api/v1', '');
       assert.match(await (await fetch(`${origin}/api-docs/`)).text(), /swagger-ui/i);
@@ -291,6 +302,7 @@ const runTests = async () => {
 
       // Hiç doğrulanmamış hesapta sıfırlama: önceden bırakılmış izin, acil kişi ve push token temizlenir
       const pre = await register('Önceden', 'onceden@example.com');
+      await api('/profiles', { method: 'POST', token: pre.token, body: { first_name: 'Önceden', last_name: 'Profil' } });
       await api('/me/access', { method: 'POST', token: pre.token, body: { viewer_id: other.id } });
       await api('/me/contacts', { method: 'POST', token: pre.token, body: { full_name: 'Saldırgan', phone_number: '+905550009999' } });
       await api('/me/push-tokens', { method: 'POST', token: pre.token, body: { provider: 'fcm', platform: 'android', installation_id: 'ATT-1', token: 'ATT' } });
@@ -691,7 +703,7 @@ const runTests = async () => {
       const hb = await api(`/me/devices/${deviceId}/heartbeat`, { method: 'POST', token: owner.token, body: { battery_level: null, active_activity_code: 'slow_walk', applied_config_version: 1 } });
       assert.equal(hb.status, 200);
       assert.equal(hb.json.data.is_connected, true);
-      assert.equal(hb.json.data.config_up_to_date, true);
+      assert.equal(hb.json.data.config_up_to_date, false, 'heartbeat CFG_OK yerine geçmez');
       const badHb = await api(`/me/devices/${deviceId}/heartbeat`, { method: 'POST', token: owner.token, body: { active_activity_code: 'walking' } });
       assert.equal(badHb.status, 422);
       const hugeHb = await api(`/me/devices/${deviceId}/heartbeat`, { method: 'POST', token: owner.token, body: { applied_config_version: 4294967296 } });
@@ -856,7 +868,7 @@ const runTests = async () => {
     });
 
     await check('Sunucu olayları: severity 2 + kritik eşik, tekrar önleme, eski veri', async () => {
-      // Uyarı seviyesi olay üretmez
+      // Uyarı aynı olayın kritikleşmesinden önce bildirim üretmez
       await send([sample({ heart_rate_bpm: 150, severity_level: 1 })]);
       // Kritik seviyede 3 ardışık paket → tek olay
       await send([1, 2, 3].map((i) => sample({ heart_rate_bpm: 150, severity_level: 2, measured_at: iso(-i * 1000) })));
@@ -897,8 +909,8 @@ const runTests = async () => {
       assert.equal(sos.status, 201);
       assert.equal(sos.json.data.event.status, 'escalated');
       assert.equal(sos.json.data.event.countdown_seconds, 0);
-      const [sosNotifs] = await pool.query("SELECT channel, recipient_contact_id FROM notifications WHERE event_id = ? AND type = 'emergency'", [sos.json.data.event.id]);
-      assert.equal(sosNotifs.length, 3, 'push yakın + sms komşu + kullanıcının kendisi');
+      const [sosNotifs] = await pool.query("SELECT channel, recipient_contact_id FROM notifications WHERE event_id = ? AND delivery_stage = 'emergency'", [sos.json.data.event.id]);
+      assert.equal(sosNotifs.length, 1, 'kabul edilmiş profil izni olmadan acil kişi push alıcısı olmaz; SMS üretilmez');
 
       const testFall = await post({ event_key: 'EV-TEST-1', event_type: 'fall', detected_at: iso(), activity_code: 'safe_fall_test' });
       assert.equal(testFall.status, 201);
@@ -910,7 +922,7 @@ const runTests = async () => {
 
       await pool.query("UPDATE events SET deadline_at = UTC_TIMESTAMP(3) - INTERVAL 1 SECOND, created_at = UTC_TIMESTAMP(3) - INTERVAL 1 MINUTE WHERE status = 'pending'");
       assert.equal(await processExpiredPendingEvents(), 2);
-      const [testNotifs] = await pool.query("SELECT recipient_contact_id FROM notifications WHERE event_id = ? AND type = 'emergency'", [testFall.json.data.event.id]);
+      const [testNotifs] = await pool.query("SELECT recipient_contact_id FROM notifications WHERE event_id = ? AND delivery_stage = 'emergency'", [testFall.json.data.event.id]);
       assert.equal(testNotifs.length, 1);
       assert.equal(testNotifs[0].recipient_contact_id, null, 'test olayında acil kişilere bildirim gitmez');
 
@@ -924,6 +936,7 @@ const runTests = async () => {
     await check('Erişim izinleri ve /users/:id salt okuma', async () => {
       assert.equal((await api(`/users/${owner.id}/summary`, { token: viewer.token })).status, 403);
 
+      await api('/profiles', { method: 'POST', token: owner.token, body: { first_name: 'Meryem', last_name: 'Profil' } });
       const req = await api('/me/access', { method: 'POST', token: owner.token, body: { viewer_id: viewer.id } });
       assert.equal(req.status, 201);
       assert.equal(req.json.data.owner_id, owner.id);
@@ -939,6 +952,8 @@ const runTests = async () => {
         const r = await api(`/users/${owner.id}/${p}`, { token: viewer.token });
         assert.equal(r.status, 200, `/users/:id/${p}`);
       }
+      assert.equal((await api(`/users/${owner.id}/measurements`, { token: viewer.token })).json.data.pagination.total, 0, 'profilsiz geçmiş yakına açılmaz');
+      assert.equal((await api(`/users/${owner.id}/measurements/latest`, { token: viewer.token })).json.data.measurement, null);
       assert.equal((await api(`/users/${owner.id}/thresholds`, { method: 'PUT', token: viewer.token, body: {} })).status, 404);
       assert.equal((await api(`/users/${owner.id}/summary`, { token: other.token })).status, 403);
 
@@ -958,12 +973,20 @@ const runTests = async () => {
     });
 
     await check('Bildirimler: listeleme ve okundu', async () => {
+      const N=await register('Bildirim Sahibi','notification-fixture@example.com');
+      const np=(await api('/profiles',{method:'POST',token:N.token,body:{first_name:'Bildirim',last_name:'Profil'}})).json.data.profile.id;
+      const ni=(await api(`/profiles/${np}/access`,{method:'POST',token:N.token,body:{viewer_id:viewer.id}})).json.data;
+      await api(`/access/${ni.id}`,{method:'PUT',token:viewer.token,body:{action:'accept'}});
+      const nd=(await api(`/profiles/${np}/devices`,{method:'POST',token:N.token,body:{device_code:'NOTIFICATION-FIX',name:'N'}})).json.data.device.id;
+      await api(`/me/devices/${nd}/events`,{method:'POST',token:N.token,body:{event_key:'NOTIFICATION-FIX-E',event_type:'manual_sos',detected_at:iso(),activity_code:'rest'}});
+
       const list = await api('/me/notifications?page=1&limit=20', { token: viewer.token });
       assert.equal(list.status, 200);
       assert.ok(list.json.data.notifications.length >= 1);
       const first = list.json.data.notifications[0];
-      assert.equal(first.type, 'emergency');
-      assert.equal(first.created_at, undefined);
+      assert.equal(first.type, 'sos');
+      assert.equal(first.delivery_stage,'emergency');
+      assert.ok(first.created_at);
       const read = await api(`/me/notifications/${first.id}/read`, { method: 'PUT', token: viewer.token, body: {} });
       assert.ok(read.json.data.read_at);
       assert.equal((await api(`/me/notifications/${first.id}/read`, { method: 'PUT', token: owner.token, body: {} })).status, 403);
@@ -1155,7 +1178,7 @@ const runTests = async () => {
       );
 
       // Eşikler etkinleştirildiğinde level=2 kritik ölçüm sunucu olayı üretir
-      await api('/me/thresholds', {
+      const enabledProfile = await api(`/me/thresholds?profile_id=${p1}`, {
         method: 'PUT',
         token: U.token,
         body: {
@@ -1170,6 +1193,7 @@ const runTests = async () => {
           is_enabled: true,
         },
       });
+      assert.equal(enabledProfile.status, 200, JSON.stringify(enabledProfile.json));
       const crit = await batch({
         profile_id: p1,
         device_id: dev1,
@@ -1323,6 +1347,32 @@ const runTests = async () => {
       assert.equal(legExt.status, 200, JSON.stringify(legExt.json));
       assert.equal(legExt.json.data.created_count, 1);
 
+      // Unicode bozulması, sınır yuvarlaması ve uçlar arası tekrar gönderim.
+      const edgeBase = { measured_at: t1, heart_rate: 30, spo2: 100, gsr_change: null, fall_candidate: 0, level: 0 };
+      const edgeItems = [
+        { ...edgeBase, sample_id: 'EXT-ZERO', stress_index: 0, impact_g: 0 },
+        { ...edgeBase, sample_id: 'EXT-MAX', heart_rate: 250, stress_index: 999.9999, impact_g: 999.99999, gsr_raw: 4294967295, movement: '🚶'.repeat(32) },
+        { ...edgeBase, sample_id: 'EXT-UNICODE', movement: '\ud800' },
+        { ...edgeBase, sample_id: 'EXT-\udfff' },
+        { ...edgeBase, sample_id: 'EXT-MOVE-LONG', movement: '🚶'.repeat(33) },
+        { ...edgeBase, sample_id: 'EXT-NULL-FLAG', heart_rate_valid: null },
+      ];
+      const edges = await batchE({ profile_id: pA, device_id: dE, measurements: edgeItems });
+      assert.equal(edges.status, 200, JSON.stringify(edges.json));
+      assert.deepEqual(edges.json.data.results.map(x => x.status), ['saved', 'saved', 'failed', 'failed', 'failed', 'failed']);
+      const edgeDup = await batchE({ profile_id: pA, device_id: dE, measurements: edgeItems.slice(0, 2) });
+      assert.equal(edgeDup.json.data.duplicate_count, 2);
+      const crossDup = await batchE({ profile_id: pA, device_id: dE, measurements: [{
+        ...edgeBase, sample_id: 'EXT-LEGACY', measured_at: t3, activity_code: 'slow_walk', config_version: 1,
+        heart_rate: 78, spo2: 98, gsr_change: 12, fall_detected: 0, impact_g: 1.25,
+        gsr_raw: 1500, stress_index: 22.5, movement: 'walk', wear_detected: 1,
+      }] });
+      assert.equal(crossDup.json.data.duplicate_count, 1, JSON.stringify(crossDup.json));
+      const [[edgeRow]] = await pool.execute('SELECT impact_g, stress_index, movement FROM measurements WHERE device_id = ? AND sample_id = ?', [dE, 'EXT-MAX']);
+      assert.equal(Number(edgeRow.impact_g), 1000);
+      assert.equal(Number(edgeRow.stress_index), 1000);
+      assert.equal(edgeRow.movement, '🚶'.repeat(32));
+
       // 4) Bileklik başka profile taşındıktan sonra da geçmiş ölçümler eski profile_id'yi korur ve tüm alanlar okunur
       await api(`/devices/${dE}/transfer`, { method: 'PUT', token: E.token, body: { action: 'move', target_profile_id: pB } });
       const histE = (await api('/me/measurements?limit=10', { token: E.token })).json.data.measurements;
@@ -1358,6 +1408,634 @@ const runTests = async () => {
       assert.equal(sumE.profile_id, pA);
       assert.equal(sumE.fall_detected, false);
       assert.equal(sumE.impact_g, 1.25);
+    });
+
+    await check('Profil bazlı okuma ve izinler: izolasyon, aktarım geçmişi, eski uçlar, iptal ve silme', async () => {
+      const U = await register('Profil Kapsam', 'scope@example.com');
+      const V = await register('Profil Takip', 'scope-view@example.com', 'follower');
+      const X = await register('Yabancı', 'scope-other@example.com');
+      const prof = async name => (await api('/profiles', { method: 'POST', token: U.token, body: { first_name: name, last_name: 'K' } })).json.data.profile.id;
+      const a = await prof('A'), b = await prof('B');
+      const d = (await api(`/profiles/${a}/devices`, { method: 'POST', token: U.token, body: { device_code: 'SCOPE-D', name: 'Scope' } })).json.data.device.id;
+      const write = async (p, sid, hr, ts) => {
+        const r = await api('/measurements/batch', { method: 'POST', token: U.token, body: { profile_id: p, device_id: d, measurements: [{ sample_id: sid, measured_at: ts, heart_rate: hr, spo2: 98, gsr_change: 10, fall_candidate: 0, level: 0 }] } });
+        assert.equal(r.json.data.saved_count, 1, JSON.stringify(r.json));
+      };
+      await write(a, 'SCOPE-A', 70, iso(-3000));
+      const eventA = await api(`/me/devices/${d}/events`, { method: 'POST', token: U.token, body: { event_key: 'SCOPE-EA', event_type: 'manual_sos', detected_at: iso(), activity_code: 'rest' } });
+      assert.equal(eventA.status, 201);
+      await api(`/devices/${d}/transfer`, { method: 'PUT', token: U.token, body: { action: 'move', target_profile_id: b } });
+      await write(b, 'SCOPE-B', 110, iso(-1000));
+      const eventB = await api(`/me/devices/${d}/events`, { method: 'POST', token: U.token, body: { event_key: 'SCOPE-EB', event_type: 'manual_sos', detected_at: iso(), activity_code: 'rest' } });
+      assert.equal(eventB.status, 201, 'başka profildeki açık olay birleştirilmez');
+      assert.equal((await api('/me/access', { method: 'POST', token: U.token, body: { viewer_id: V.id } })).status, 422, 'çok profilde profile_id zorunlu');
+      assert.equal((await api(`/profiles/${a}/access`, { method: 'POST', token: X.token, body: { viewer_id: V.id } })).status, 404);
+      assert.equal((await api(`/profiles/${a}/access`, { method: 'POST', token: U.token, body: { viewer_id: [V.id] } })).status, 422);
+      const invite = await api(`/profiles/${a}/access`, { method: 'POST', token: U.token, body: { viewer_id: V.id } });
+      assert.equal(invite.status, 201, JSON.stringify(invite.json));
+      assert.equal(invite.json.data.profile_id, a);
+      assert.equal((await api(`/profiles/${a}`, { token: V.token })).status, 404, 'bekleyen izin okunamaz');
+      await api(`/me/access/${invite.json.data.id}`, { method: 'PUT', token: V.token, body: { action: 'accept' } });
+      const photoBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+      const photoBody = new FormData(); photoBody.append('photo', new Blob([photoBytes], { type: 'image/png' }), 'a.png');
+      assert.equal((await fetch(`${baseUrl}/profiles/${a}/photo`, { method: 'PUT', headers: { Authorization: `Bearer ${U.token}` }, body: photoBody })).status, 200);
+      const sharedPhoto = await fetch(`${baseUrl}/profiles/${a}/photo`, { headers: { Authorization: `Bearer ${V.token}` } });
+      assert.equal(sharedPhoto.status, 200);
+      assert.deepEqual(Buffer.from(await sharedPhoto.arrayBuffer()), photoBytes);
+      const c = await prof('Yeni');
+      assert.deepEqual((await api('/profiles', { token: V.token })).json.data.profiles.map(p => p.id), [a]);
+      for (const suffix of ['', '/measurements/latest', '/measurements', '/summary', '/photo']) {
+        assert.equal((await api(`/profiles/${b}${suffix}`, { token: V.token })).status, 404, suffix);
+        assert.equal((await api(`/profiles/${c}${suffix}`, { token: V.token })).status, 404, 'yeni profil otomatik açılmaz');
+      }
+      const latest = await api(`/profiles/${a}/measurements/latest`, { token: V.token });
+      assert.equal(latest.json.data.measurement.sample_id, 'SCOPE-A');
+      assert.equal(latest.json.data.last_valid.heart_rate_bpm.value, 70);
+      const oldLatest = await api(`/users/${U.id}/measurements/latest`, { token: V.token });
+      assert.equal(oldLatest.json.data.measurement.sample_id, 'SCOPE-A');
+      const sum = (await api(`/users/${U.id}/summary`, { token: V.token })).json.data;
+      assert.equal(sum.latest_measurement.heart_rate_bpm, 70);
+      assert.equal(sum.device, null, 'izin verilmeyen güncel profilin cihazı gizlenir');
+      assert.equal(sum.active_event_count, 1);
+      const events = (await api(`/users/${U.id}/events`, { token: V.token })).json.data.events;
+      assert.deepEqual(events.map(e => e.id), [eventA.json.data.event.id]);
+      const history = await api(`/profiles/${a}/measurements?page=1&limit=1`, { token: V.token });
+      assert.equal(history.json.data.pagination.total, 1);
+      assert.equal(history.json.data.measurements[0].profile_id, a);
+      const filtered = await api(`/profiles/${a}/measurements?start_date=${encodeURIComponent(iso(1000))}`, { token: V.token });
+      assert.equal(filtered.json.data.pagination.total, 0);
+      assert.equal((await api(`/profiles/${a}/measurements?start_date=oops`, { token: V.token })).status, 400);
+      assert.equal((await api(`/profiles/${a}/measurements?start_date=2030-01-02&end_date=2020-01-01`, { token: V.token })).status, 400);
+      assert.equal((await api(`/profiles/${a}`, { method: 'PUT', token: V.token, body: { first_name: 'X', last_name: 'X', description: null } })).status, 403);
+      assert.equal((await api(`/profiles/${a}`, { method: 'DELETE', token: V.token })).status, 403);
+      const inviteB = await api('/me/access', { method: 'POST', token: U.token, body: { viewer_id: V.id, profile_id: b } });
+      assert.equal(inviteB.status, 201);
+      await api(`/me/access/${inviteB.json.data.id}`, { method: 'PUT', token: V.token, body: { action: 'accept' } });
+      const union = await api(`/users/${U.id}/measurements`, { token: V.token });
+      assert.equal(union.json.data.pagination.total, 2);
+      await api(`/me/access/${invite.json.data.id}`, { method: 'DELETE', token: U.token });
+      assert.equal((await api(`/profiles/${a}/summary`, { token: V.token })).status, 404);
+      assert.equal((await fetch(`${baseUrl}/profiles/${a}/photo`, { headers: { Authorization: `Bearer ${V.token}` } })).status, 404);
+      assert.deepEqual((await api(`/users/${U.id}/measurements`, { token: V.token })).json.data.measurements.map(m => m.sample_id), ['SCOPE-B']);
+      await api(`/profiles/${b}`, { method: 'DELETE', token: U.token });
+      assert.equal((await api(`/users/${U.id}/summary`, { token: V.token })).status, 403);
+      assert.deepEqual((await api('/profiles', { token: V.token })).json.data.profiles, []);
+      const ownHistory = await api('/me/measurements', { token: U.token });
+      assert.equal(ownHistory.json.data.pagination.total, 2, 'sahibin eski hesap ucu silinmiş profil geçmişini korur');
+      assert.equal((await api(`/profiles/${b}/summary`, { token: U.token })).status, 404);
+      const raceInvite = await api(`/profiles/${c}/access`, { method: 'POST', token: U.token, body: { viewer_id: V.id } });
+      const [raceAccept, raceDelete] = await Promise.all([
+        api(`/me/access/${raceInvite.json.data.id}`, { method: 'PUT', token: V.token, body: { action: 'accept' } }),
+        api(`/profiles/${c}`, { method: 'DELETE', token: U.token }),
+      ]);
+      assert.equal(raceDelete.status, 200, JSON.stringify(raceDelete.json));
+      assert.ok([200,409].includes(raceAccept.status), JSON.stringify(raceAccept.json));
+      const [[racePerm]] = await pool.execute('SELECT status FROM access_permissions WHERE id = ?', [raceInvite.json.data.id]);
+      assert.equal(racePerm.status, 'revoked', 'eşzamanlı kabul/silme sonunda izin kapalıdır');
+      assert.equal((await api(`/profiles/${c}/summary`, { token: V.token })).status, 404);
+      const [dormant] = await pool.execute("INSERT INTO access_permissions (owner_id, viewer_id, profile_id, status) VALUES (?, ?, NULL, 'pending')", [U.id, V.id]);
+      assert.equal((await api(`/me/access/${dormant.insertId}`, { method: 'PUT', token: V.token, body: { action: 'accept' } })).status, 409, 'profilsiz eski davet kabul edilip yetki açamaz');
+      assert.equal((await api(`/me/access/${dormant.insertId}`, { method: 'PUT', token: V.token, body: { action: 'reject' } })).json.data.status, 'rejected', 'profilsiz eski davet reddedilebilir');
+
+    });
+
+    await check('Profil eşikleri ve CFG senkronizasyonu: izolasyon, sürüm, tekrar/taşıma ve ölçüm değerlendirmesi', async () => {
+      const U = await register('Ayar Sahibi','config@example.com');
+      const V = await register('Ayar Takipçi','config-view@example.com','follower');
+      const X = await register('Ayar Yabancı','config-other@example.com');
+      const prof = async name => (await api('/profiles',{method:'POST',token:U.token,body:{first_name:name,last_name:'C'}})).json.data.profile.id;
+      const a = await prof('A'), b = await prof('B');
+      const d = (await api(`/profiles/${a}/devices`,{method:'POST',token:U.token,body:{device_code:'CONFIG-D',name:'Config'}})).json.data.device.id;
+      const get = (p,token=U.token) => api(`/profiles/${p}/thresholds`,{token});
+      const put = (p,body,token=U.token) => api(`/profiles/${p}/thresholds`,{method:'PUT',token,body});
+      const settings = {hr_critical_low_bpm:50,hr_warning_low_bpm:60,hr_warning_high_bpm:100,hr_critical_high_bpm:180,spo2_critical_low_percent:91,spo2_warning_low_percent:95,gsr_warning_delta_pct:10,gsr_high_delta_pct:20,is_enabled:true,activity_id:1,fall_thresholds:{freefall_threshold_mps2:3,impact_threshold_mps2:20,still_std_threshold_mps2:1.4,still_duration_ms:1000}};
+      assert.equal((await get(a)).json.data.config_version,1);
+      assert.equal((await get(a)).json.data.sync,null);
+      assert.equal((await put(a,{hr_critical_high_bpm:180})).status,422);
+      assert.equal((await put(a,{...settings,hr_critical_low_bpm:50.001,hr_warning_low_bpm:50.002})).status,422,'DB hassasiyetinde eşitlenen nabız eşikleri reddedilir');
+      assert.equal((await put(a,{...settings,fall_thresholds:{...settings.fall_thresholds,freefall_threshold_mps2:5,impact_threshold_mps2:5.00001}})).status,422);
+      assert.equal((await put(a,{...settings,activity_id:9})).status,422);
+      assert.equal((await put(a,settings,X.token)).status,404);
+      assert.equal((await get(a,V.token)).status,404);
+      assert.equal((await put(a,settings,V.token)).status,403);
+      let changed = await put(a,settings);
+      assert.equal(changed.status,200,JSON.stringify(changed.json));
+      let version = changed.json.data.config_version;
+      assert.equal(version,2);
+      assert.equal((await get(b)).json.data.hr_critical_high_bpm,120);
+      assert.equal((await get(b)).json.data.is_enabled,false);
+      const c = await prof('Yeni');
+      assert.equal((await get(c)).json.data.hr_critical_high_bpm,120,'yeni profil başka profilin değişen eşiklerini almaz');
+      const cfg = await api(`/profiles/${a}/device-config`,{token:U.token});
+      assert.equal(cfg.status,200,JSON.stringify(cfg.json));
+      assert.equal(cfg.json.data.activity_id,1);
+      assert.equal(cfg.json.data.ble_commands[2],'HR,50,60,100,180');
+      assert.equal((await api('/me/thresholds',{token:U.token})).status,409);
+      assert.equal((await api(`/me/thresholds?profile_id=${a}`,{token:U.token})).json.data.hr_critical_high_bpm,180);
+      const invite = await api(`/profiles/${a}/access`,{method:'POST',token:U.token,body:{viewer_id:V.id}});
+      await api(`/me/access/${invite.json.data.id}`,{method:'PUT',token:V.token,body:{action:'accept'}});
+      assert.equal((await get(a,V.token)).status,200);
+      assert.equal((await api(`/users/${U.id}/thresholds`,{token:V.token})).json.data.hr_critical_high_bpm,180);
+      assert.equal((await api(`/users/${U.id}/thresholds?profile_id=${b}`,{token:V.token})).status,404);
+      assert.equal((await api(`/profiles/${a}/device-config`,{token:V.token})).status,403);
+      const sync = (status,extra={},p=a,token=U.token) => api(`/profiles/${p}/thresholds/sync`,{method:'POST',token,body:{device_id:d,config_version:version,status,...extra}});
+      const heartbeat = body => api(`/me/devices/${d}/heartbeat`,{method:'POST',token:U.token,body});
+      assert.equal((await heartbeat({applied_config_version:version,active_activity_code:'slow_walk'})).json.data.config_up_to_date,false);
+      assert.equal((await heartbeat({})).json.data.applied_config_version,null);
+      assert.equal((await sync('CFG_OK',{sync_id:'a'.repeat(32)})).status,409);
+      assert.equal((await sync('CFG_OK')).status,422);
+      assert.equal((await sync('CFG_READY',{config_version:4294967296})).status,422);
+      assert.equal((await sync('CFG_READY',{},a,V.token)).status,403);
+      assert.equal((await sync('CFG_READY',{config_version:1})).status,409);
+      assert.equal((await sync('CFG_READY',{config_version:1},b)).status,409);
+      const ready1 = await sync('CFG_READY');
+      assert.equal(ready1.status,200,JSON.stringify(ready1.json));
+      assert.equal(ready1.json.data.config_up_to_date,false);
+      const oldToken = ready1.json.data.sync.sync_id;
+      const ready2 = await sync('CFG_READY');
+      const token2 = ready2.json.data.sync.sync_id;
+      assert.notEqual(token2,oldToken);
+      assert.equal((await sync('CFG_OK',{sync_id:oldToken})).status,409);
+      const failed = await sync('CFG_ERR',{sync_id:token2});
+      assert.equal(failed.json.data.config_up_to_date,false);
+      assert.equal((await sync('CFG_ERR',{sync_id:token2})).status,200);
+      assert.equal((await sync('CFG_OK',{sync_id:token2})).status,409);
+      const ready3 = await sync('CFG_READY');
+      const token3 = ready3.json.data.sync.sync_id;
+      const ok = await sync('CFG_OK',{sync_id:token3});
+      assert.equal(ok.json.data.config_up_to_date,true,JSON.stringify(ok.json));
+      assert.equal((await sync('CFG_OK',{sync_id:token3})).json.data.config_up_to_date,true);
+      assert.equal((await sync('CFG_ERR',{sync_id:token3})).status,409);
+      assert.equal((await get(a)).json.data.config_up_to_date,true);
+      assert.equal((await heartbeat({applied_config_version:999})).json.data.applied_config_version,version,'heartbeat onaylı sürümü ezemez');
+      assert.equal((await heartbeat({active_activity_code:'rest'})).json.data.config_up_to_date,false);
+      assert.equal((await sync('CFG_OK',{sync_id:token3})).status,409,'aktivite sapmasında eski onay geçersizleşir');
+      assert.equal((await heartbeat({active_activity_code:'slow_walk'})).json.data.config_up_to_date,false,'heartbeat eski onayı diriltemez');
+      const restoreReady = await sync('CFG_READY');
+      assert.equal((await sync('CFG_OK',{sync_id:restoreReady.json.data.sync.sync_id})).json.data.config_up_to_date,true);
+      const updates = await Promise.all([put(a,settings),put(a,settings)]);
+      assert.deepEqual(updates.map(r=>r.json.data.config_version).sort((x,y)=>x-y),[3,4]);
+      version = 4;
+      assert.equal((await get(a)).json.data.sync,null);
+      assert.equal((await heartbeat({})).json.data.config_up_to_date,false);
+      assert.equal((await sync('CFG_OK',{sync_id:token3})).status,409,'eski deneme yeni sürüm için kullanılamaz');
+      const exp = await sync('CFG_READY');
+      await pool.execute('UPDATE device_config_sync SET expires_at = UTC_TIMESTAMP(3) - INTERVAL 1 SECOND WHERE device_id = ?',[d]);
+      assert.equal((await sync('CFG_OK',{sync_id:exp.json.data.sync.sync_id})).status,409);
+      const newest = await sync('CFG_READY');
+      const newestId = newest.json.data.sync.sync_id;
+      await api(`/devices/${d}/transfer`,{method:'PUT',token:U.token,body:{action:'move',target_profile_id:b}});
+      assert.equal((await heartbeat({})).json.data.applied_config_version,null);
+      await api(`/devices/${d}/transfer`,{method:'PUT',token:U.token,body:{action:'move',target_profile_id:a}});
+      assert.equal((await sync('CFG_OK',{sync_id:newestId})).status,409,'gidip geri atamada eski sync geçmez');
+      await pool.execute('UPDATE profile_thresholds SET config_version = 4294967295 WHERE profile_id = ?',[a]);
+      assert.equal((await put(a,settings)).status,409);
+      await pool.execute('UPDATE profile_thresholds SET config_version = ? WHERE profile_id = ?',[version,a]);
+      const sendCrit = async (p,sid) => {
+        const r = await api('/measurements/batch',{method:'POST',token:U.token,body:{profile_id:p,device_id:d,measurements:[{sample_id:sid,measured_at:iso(),heart_rate:150,spo2:98,gsr_change:10,fall_candidate:0,level:2}]}});
+        assert.equal(r.json.data.saved_count,1,JSON.stringify(r.json));
+      };
+      await sendCrit(a,'CONFIG-CRIT-A');
+      const aWarnings = (await api('/me/events',{token:U.token})).json.data.events;
+      assert.equal(aWarnings.length,1,'profil A uyarı sınırı 100');
+      assert.equal(aWarnings[0].severity,'warning','kritik sınırı 180 olduğundan kritik değildir');
+      assert.equal((await put(b,{...settings,hr_critical_high_bpm:120})).status,200);
+      await api(`/devices/${d}/transfer`,{method:'PUT',token:U.token,body:{action:'move',target_profile_id:b}});
+      await sendCrit(b,'CONFIG-CRIT-B');
+      const events = (await api('/me/events',{token:U.token})).json.data.events;
+      assert.equal(events.length,2);
+      assert.equal(events.filter(e=>e.severity==='critical').length,1);
+      assert.equal(events[0].event_type,'high_heart_rate');
+      const readyB = await sync('CFG_READY',{config_version:2},b);
+      assert.equal(readyB.status,200,JSON.stringify(readyB.json));
+      const syncB = readyB.json.data.sync.sync_id;
+      await api(`/profiles/${b}/devices/${d}`,{method:'DELETE',token:U.token});
+      assert.equal((await sync('CFG_OK',{config_version:2,sync_id:syncB},b)).status,409);
+      await api(`/profiles/${b}/devices`,{method:'POST',token:U.token,body:{device_id:d}});
+      assert.equal((await sync('CFG_OK',{config_version:2,sync_id:syncB},b)).status,409);
+      await api(`/profiles/${b}`,{method:'DELETE',token:U.token});
+      assert.equal((await get(b)).status,404);
+      await api(`/me/access/${invite.json.data.id}`,{method:'DELETE',token:U.token});
+      assert.equal((await get(a,V.token)).status,404);
+      assert.equal((await put(a,{...settings,activity_id:2,fall_thresholds:{...settings.fall_thresholds,impact_threshold_mps2:22}})).status,200);
+      assert.equal((await api(`/me/fall-thresholds/slow_walk?profile_id=${a}`,{token:U.token})).json.data.impact_threshold_mps2,20,'diğer aktivite eşikleri korunur');
+      assert.equal((await api(`/me/fall-thresholds?profile_id=${a}`,{token:U.token})).json.data.fall_thresholds.length,9);
+      await pool.execute('UPDATE profile_thresholds SET hr_critical_low_bpm = NULL,is_enabled = FALSE WHERE profile_id = ?',[a]);
+      assert.equal((await get(a)).json.data.hr_critical_low_bpm,null,'bilinmeyen eşik uydurulmaz');
+      assert.equal((await api(`/profiles/${a}/device-config`,{token:U.token})).status,409,'eksik eşik BLE komutuna çevrilmez');
+      assert.equal((await put(a,settings)).status,200);
+    });
+
+    await check('Olay dönemleri, önem yükselmesi, deadline, filtreler, yetki ve kalıcı tekrar anahtarları', async () => {
+      const U = await register('Olay Sahibi','episode@example.com');
+      const V = await register('Olay Takipçi','episode-view@example.com','follower');
+      const X = await register('Olay Yabancı','episode-other@example.com');
+      const prof = async name => (await api('/profiles',{method:'POST',token:U.token,body:{first_name:name,last_name:'E'}})).json.data.profile.id;
+      const a = await prof('A'), b = await prof('B');
+      const d = (await api(`/profiles/${a}/devices`,{method:'POST',token:U.token,body:{device_code:'EPISODE-D',name:'Episode'}})).json.data.device.id;
+      const config = {hr_critical_low_bpm:50,hr_warning_low_bpm:60,hr_warning_high_bpm:100,hr_critical_high_bpm:120,spo2_critical_low_percent:91,spo2_warning_low_percent:95,gsr_warning_delta_pct:10,gsr_high_delta_pct:20,is_enabled:true,activity_id:0,fall_thresholds:{freefall_threshold_mps2:3,impact_threshold_mps2:18,still_std_threshold_mps2:1.4,still_duration_ms:1000}};
+      assert.equal((await api(`/profiles/${a}/thresholds`,{method:'PUT',token:U.token,body:config})).status,200);
+      const base = Date.now()-120000;
+      let seq = 0, clock = 0;
+      const time = () => new Date(base+(++clock)*1000).toISOString();
+      const write = async (overrides={},profile=a) => {
+        const m = {sample_id:`EPISODE-M-${++seq}`,measured_at:time(),heart_rate:78,spo2:98,gsr_change:5,fall_candidate:0,fall_detected:false,level:0,activity_code:'rest',...overrides};
+        const r = await api('/measurements/batch',{method:'POST',token:U.token,body:{profile_id:profile,device_id:d,measurements:[m]}});
+        assert.equal(r.status,200,JSON.stringify(r.json)); assert.equal(r.json.data.saved_count,1,JSON.stringify(r.json));
+        return {...m,id:r.json.data.results[0].measurement_id};
+      };
+      const list = async suffix => {
+        const r = await api(`/profiles/${a}/events${suffix || ''}`,{token:U.token}); assert.equal(r.status,200,JSON.stringify(r.json)); return r.json.data;
+      };
+      const detail = async (id,token=U.token) => api(`/events/${id}`,{token});
+      const close = (id,action='cancel',token=U.token,extra={}) => api(`/me/events/${id}`,{method:'PUT',token,body:{action,...extra}});
+      const phone = body => api(`/me/devices/${d}/events`,{method:'POST',token:U.token,body});
+      await write({level:2});
+      assert.equal((await list()).pagination.total,0,'level tek başına olay üretemez');
+      const first = await write({heart_rate:110,level:1});
+      const warning = (await list()).events[0];
+      assert.equal(warning.severity,'warning'); assert.equal(warning.profile_id,a);
+      assert.equal(warning.deadline_at,null); assert.equal(warning.countdown_seconds,0);
+      assert.ok(warning.description); assert.equal(warning.measurement_id,first.id);
+      const [[{n:warningNotifications}]] = await pool.execute('SELECT COUNT(*) n FROM notifications WHERE event_id = ?',[warning.id]);
+      assert.equal(Number(warningNotifications),0,'uyarı bildirim üretmez');
+      await write({heart_rate:null,level:2});
+      assert.equal((await detail(warning.id)).json.data.event.condition_cleared_at,null,'null sensör normal sayılmaz');
+      await write({heart_rate:145,level:2});
+      const critical = (await detail(warning.id)).json.data.event;
+      assert.equal(critical.id,warning.id); assert.equal(critical.severity,'critical'); assert.ok(critical.deadline_at);
+      assert.equal(critical.measurement_id,first.id,'ilk tetikleyen ölçüm bağı korunur');
+      assert.ok(critical.last_detected_at > warning.last_detected_at);
+      await write({heart_rate:146,level:2});
+      assert.equal((await detail(critical.id)).json.data.event.deadline_at,critical.deadline_at,'paket timerı uzatmaz');
+      assert.equal((await list()).pagination.total,1);
+      const [[{n:countdownNotifications}]] = await pool.execute("SELECT COUNT(*) n FROM notifications WHERE event_id = ? AND delivery_stage = 'countdown'",[critical.id]);
+      assert.equal(Number(countdownNotifications),1);
+      assert.equal((await close(critical.id)).status,200);
+      await write({heart_rate:148,level:2});
+      assert.equal((await list()).pagination.total,1,'kapatılmış kritik koşul sürerken yeni alarm açılmaz');
+      assert.equal((await detail(critical.id)).json.data.event.status,'cancelled');
+      const normal = await write();
+      assert.ok((await detail(critical.id)).json.data.event.condition_cleared_at);
+      await write({heart_rate:149,level:2,measured_at:new Date(new Date(normal.measured_at).getTime()-500).toISOString()});
+      assert.equal((await list()).pagination.total,1,'sırasız eski paket koşulu diriltmez');
+      await write({heart_rate:150,level:2});
+      const next = (await list()).events[0];
+      assert.notEqual(next.id,critical.id,'iyileşme sonrası yeni dönem yeni olaydır');
+      assert.equal((await api(`/events/${next.id}`)).status,401);
+      assert.equal((await detail('bad')).status,400);
+      assert.equal((await detail(next.id,X.token)).status,404);
+      assert.equal((await detail(next.id,V.token)).status,404);
+      const invite = await api(`/profiles/${a}/access`,{method:'POST',token:U.token,body:{viewer_id:V.id}});
+      await api(`/me/access/${invite.json.data.id}`,{method:'PUT',token:V.token,body:{action:'accept'}});
+      assert.equal((await detail(next.id,V.token)).status,200);
+      assert.equal((await close(next.id,'cancel',V.token)).status,403);
+      assert.equal((await close(next.id,'cancel',X.token)).status,404);
+      const filtered = await list('?event_type=high_heart_rate&severity=critical&status=pending&page=1&limit=1');
+      assert.equal(filtered.pagination.total,1); assert.equal(filtered.events[0].id,next.id);
+      for (const q of ['event_type=nope','status=nope','severity=nope','event_type[]=fall','start_date[]=2026-01-01','start_date=2026-02-30','start_date=0999-01-01','start_date=2026-12-03T24:00:00Z','start_date=2030-01-01&end_date=2020-01-01','page='+ '9'.repeat(300)]) {
+        assert.equal((await api(`/profiles/${a}/events?${q}`,{token:U.token})).status,400,q);
+      }
+      assert.equal((await list('?start_date=2030-01-01')).pagination.total,0);
+      assert.equal((await api(`/profiles/${b}/events`,{token:V.token})).status,404);
+      await pool.execute('UPDATE events SET created_at = UTC_TIMESTAMP(3) - INTERVAL 1 MINUTE,deadline_at = UTC_TIMESTAMP(3) - INTERVAL 1 SECOND WHERE id = ?',[next.id]);
+      assert.equal((await close(next.id)).status,409,'worker çalışmasa bile deadline sonrası cancel yok');
+      assert.equal((await close(next.id,'resolve')).status,409,'resolve ile deadline denetimi aşılamaz');
+      assert.equal((await api('/me/contacts',{method:'POST',token:U.token,body:{full_name:'İzinli Takipçi',linked_user_id:V.id,priority:1}})).status,201);
+      await Promise.all([processExpiredPendingEvents(),processExpiredPendingEvents()]);
+      assert.equal((await detail(next.id)).json.data.event.status,'escalated');
+      const [[{n:emergencies}]] = await pool.execute("SELECT COUNT(*) n FROM notifications WHERE event_id = ? AND delivery_stage = 'emergency'",[next.id]);
+      assert.equal(Number(emergencies),2,'paralel worker alıcı bildirimini çoğaltmaz');
+      assert.equal((await close(next.id,'resolve')).status,200);
+      await write({heart_rate:150,level:2});
+      assert.equal((await list()).pagination.total,2,'çözme tek başına fizyolojik iyileşme değildir');
+      await write();
+      // Uyarı kapatılmış olsa bile gerçekten kritikleşirse aynı kimlikte alarm açılır.
+      await write({heart_rate:110,level:1});
+      const closedWarning = (await list()).events[0];
+      assert.equal((await close(closedWarning.id)).status,200);
+      await write({heart_rate:145,level:2});
+      assert.equal((await detail(closedWarning.id)).json.data.event.status,'pending');
+      assert.equal((await detail(closedWarning.id)).json.data.event.severity,'critical');
+      await write();
+      const fallSample = await write({fall_candidate:1});
+      const fallWarning = (await list('?event_type=fall')).events[0];
+      assert.equal(fallWarning.severity,'warning');
+      const fallBody = {event_key:'EPISODE-FALL-1',event_type:'fall',detected_at:time(),activity_code:'rest',measurement_sample_id:fallSample.sample_id,description:'Telefon düşme tespiti'};
+      const promoted = await phone(fallBody);
+      assert.equal(promoted.status,200,JSON.stringify(promoted.json));
+      assert.equal(promoted.json.data.event.id,fallWarning.id); assert.equal(promoted.json.data.event.severity,'critical');
+      assert.equal(promoted.json.data.event.description,'Telefon düşme tespiti');
+      const aliasBody = {...fallBody,event_key:'EPISODE-FALL-2'};
+      assert.equal((await phone(aliasBody)).json.data.event.id,fallWarning.id);
+      assert.equal((await phone({...fallBody,description:'Farklı veri'})).status,409);
+      assert.equal((await phone({...fallBody,event_key:'srv-prohibited'})).status,422);
+      assert.equal((await phone({...fallBody,event_key:'EPISODE-LONG-DESC',description:'a'.repeat(501)})).status,422);
+      assert.equal((await close(fallWarning.id,'cancel',U.token,{resolution_reason:'a'.repeat(256)})).status,422);
+      await write();
+      assert.equal((await phone(aliasBody)).json.data.event.id,fallWarning.id,'birleşen anahtar normalleşme sonrasında da eski olayı döndürür');
+      await write({fall_candidate:1,fall_detected:true,level:0});
+      const fallNext = (await list('?event_type=fall')).events[0];
+      assert.notEqual(fallNext.id,fallWarning.id); assert.equal(fallNext.severity,'critical');
+      assert.equal((await close(fallWarning.id)).status,200);
+      // Unicode öneki sunucu anahtarıyla aynı sayılmamalı.
+      const unicodeKey = 'śrv-UNICODE-fall';
+      const unicodePhone = await phone({event_key:unicodeKey,event_type:'manual_sos',detected_at:time(),activity_code:'rest'});
+      assert.equal(unicodePhone.status,201,JSON.stringify(unicodePhone.json));
+      await write({sample_id:'UNICODE',fall_candidate:1,fall_detected:true});
+      const [[unicodeAlias]] = await pool.execute("SELECT event_id FROM event_ingestions WHERE device_id = ? AND event_key = 'srv-UNICODE-fall'",[d]);
+      assert.notEqual(String(unicodeAlias.event_id),unicodePhone.json.data.event.id);
+      assert.equal((await detail(String(unicodeAlias.event_id))).json.data.event.event_type,'fall');
+      // Önceki sürümden kalmış tam srv- anahtarı da yeni sunucu alarmını yutamaz.
+      const [poison] = await pool.execute(`INSERT INTO events (user_id,device_id,profile_id,event_key,event_type,status,severity,detected_at,last_detected_at,countdown_seconds,deadline_at)
+        VALUES (?,?,?,'srv-LEGACY-COLLISION-fall','manual_sos','escalated','critical',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3),0,UTC_TIMESTAMP(3))`,[U.id,d,a]);
+      await pool.execute("INSERT INTO event_ingestions (device_id,user_id,event_key,event_id,source) VALUES (?,?,'srv-LEGACY-COLLISION-fall',?,'legacy')",[d,U.id,poison.insertId]);
+      await write({sample_id:'LEGACY-COLLISION',fall_candidate:1,fall_detected:true});
+      const [[{n:fallbackAliases}]] = await pool.execute("SELECT COUNT(*) n FROM event_ingestions WHERE device_id = ? AND event_id = ? AND source = 'server'",[d,fallNext.id]);
+      assert.ok(Number(fallbackAliases)>=2);
+      await api(`/devices/${d}/transfer`,{method:'PUT',token:U.token,body:{action:'move',target_profile_id:b}});
+      assert.equal((await phone({...fallBody,event_key:'EPISODE-WRONG-PROFILE',detected_at:time()})).status,409);
+      assert.equal((await phone({...fallBody,event_key:'EPISODE-NO-MEASUREMENT',measurement_sample_id:'not-found',detected_at:time()})).status,422);
+      assert.equal((await phone(aliasBody)).json.data.event.id,fallWarning.id,'aynı telefon isteği taşıma sonrasında da eski olayı döndürür');
+      const sosBody = {event_key:'EPISODE-SOS-1',event_type:'manual_sos',detected_at:time(),activity_code:'rest'};
+      const sos = await phone(sosBody); assert.equal(sos.status,201); assert.equal(sos.json.data.event.status,'escalated');
+      const sosAlias = {...sosBody,event_key:'EPISODE-SOS-2',detected_at:time()};
+      assert.equal((await phone(sosAlias)).json.data.event.id,sos.json.data.event.id);
+      const oldSos = await phone({...sosBody,event_key:'EPISODE-SOS-OLD-TIME'});
+      assert.equal(oldSos.json.data.event.id,sos.json.data.event.id);
+      assert.equal(oldSos.json.data.event.last_detected_at,sosAlias.detected_at,'eski SOS tekrarı son gözlem zamanını geri alamaz');
+      assert.equal((await close(sos.json.data.event.id,'resolve')).status,200);
+      const newSos = await phone({...sosBody,event_key:'EPISODE-SOS-3',detected_at:time()});
+      assert.equal(newSos.status,201); assert.notEqual(newSos.json.data.event.id,sos.json.data.event.id);
+      assert.equal((await phone(sosAlias)).json.data.event.id,sos.json.data.event.id);
+      assert.equal((await detail(newSos.json.data.event.id,V.token)).status,404);
+      const followerEvents = await api(`/users/${U.id}/events`,{token:V.token});
+      assert.ok(followerEvents.json.data.events.every(e=>e.profile_id===a),'eski uç başka profili sızdırmaz');
+      const future = Date.now();
+      await write({sample_id:'FUTURE-WARN',measured_at:new Date(future+120000).toISOString(),fall_candidate:1},b);
+      const bFall = (await api(`/profiles/${b}/events?event_type=fall`,{token:U.token})).json.data.events[0];
+      await write({sample_id:'FUTURE-OLDER-NORMAL',measured_at:new Date(future+60000).toISOString()},b);
+      assert.equal((await detail(bFall.id)).json.data.event.condition_cleared_at,null,'farklı gelecek örnekleri kırpılıp eski normal kritik koşulu silemez');
+      await write({sample_id:'FUTURE-CRIT',measured_at:new Date(future+180000).toISOString(),fall_candidate:1,fall_detected:true},b);
+      assert.equal((await detail(bFall.id)).json.data.event.severity,'critical');
+      assert.equal((await api(`/profiles/${b}/events?event_type=fall`,{token:U.token})).json.data.pagination.total,1);
+      await api(`/profiles/${a}`,{method:'DELETE',token:U.token});
+      assert.equal((await detail(next.id,V.token)).status,404);
+      assert.equal((await detail(next.id)).status,200,'sahip silinmiş profil olay geçmişini korur');
+    });
+
+    await check('Takip ilişkileri: çoklu profil/kişi, yol uyumu, canlı okuma ve tüm okumalarda anında iptal', async () => {
+      const A = await register('Erişim Sahibi A','access-a@example.com');
+      const B = await register('Erişim Sahibi B','access-b@example.com');
+      const F = await register('Takipçi F','access-f@example.com','follower');
+      const V = await register('Takipçi V','access-v@example.com','follower');
+      const profile = async (u,name) => (await api('/profiles',{method:'POST',token:u.token,body:{first_name:name,last_name:'Access'}})).json.data.profile.id;
+      const a1=await profile(A,'A1'),a2=await profile(A,'A2'),a3=await profile(A,'Paylaşılmayan'),b1=await profile(B,'B1');
+      const device = async (u,p,code) => (await api(`/profiles/${p}/devices`,{method:'POST',token:u.token,body:{device_code:code,name:code}})).json.data.device.id;
+      const d1=await device(A,a1,'ACCESS-A1'),d2=await device(A,a2,'ACCESS-A2'),db=await device(B,b1,'ACCESS-B1');
+      let tick=0;const base=Date.now()-10000;
+      const write = async(u,p,d,hr) => {
+        const sid=`ACCESS-M-${++tick}`;
+        const r=await api('/measurements/batch',{method:'POST',token:u.token,body:{profile_id:p,device_id:d,measurements:[{sample_id:sid,measured_at:new Date(base+tick*1000).toISOString(),heart_rate:hr,spo2:98,gsr_change:5,fall_candidate:0,level:0}]}});
+        assert.equal(r.json.data.saved_count,1,JSON.stringify(r.json));return sid;
+      };
+      await write(A,a1,d1,70);const a2sid=await write(A,a2,d2,90);await write(B,b1,db,80);
+      const invite = body => api(`/users/${A.id}/access`,{method:'POST',token:A.token,body});
+      for (const body of [{viewer_id:F.id,profile_ids:[]},{viewer_id:F.id,profile_ids:[a1,a1]},{viewer_id:F.id,profile_ids:[[a1]]},{viewer_id:F.id,profile_id:a1,profile_ids:[a1]},{viewer_id:F.id,profile_ids:null},{viewer_id:[F.id],profile_ids:[a1]}]) {
+        assert.equal((await invite(body)).status,422,JSON.stringify(body));
+      }
+      assert.equal((await invite({viewer_id:V.id,profile_ids:[a3,b1]})).status,404);
+      const [[{n:partial}]]=await pool.execute('SELECT COUNT(*) n FROM access_permissions WHERE owner_id = ? AND viewer_id = ?',[A.id,V.id]);assert.equal(Number(partial),0,'geçersiz seçim kısmi davet bırakmaz');
+      assert.equal((await api(`/users/${B.id}/access`,{method:'POST',token:A.token,body:{viewer_id:F.id,profile_ids:[b1]}})).status,404);
+      assert.equal((await api('/users/bad/access',{method:'POST',token:A.token,body:{viewer_id:F.id,profile_ids:[a1]}})).status,400);
+      assert.equal((await api(`/users/${A.id}/access`,{method:'POST',token:F.token,body:{viewer_id:V.id,profile_ids:[a1]}})).status,403);
+      assert.equal((await api(`/users/${A.id}/access`,{method:'POST',body:{viewer_id:F.id,profile_ids:[a1]}})).status,401);
+      const batch=await invite({viewer_id:F.id,profile_ids:[a1,a2]});assert.equal(batch.status,201,JSON.stringify(batch.json));
+      assert.equal(batch.json.data.created_count,2);const [pa1,pa2]=batch.json.data.permissions;
+      assert.deepEqual(batch.json.data.permissions.map(p=>p.profile_id),[a1,a2]);
+      assert.equal((await invite({viewer_id:F.id,profile_ids:[a1,a2]})).status,200,'bekleyen toplu istek tekrar gönderilebilir');
+      assert.equal((await api(`/profiles/${a1}/measurements/latest`,{token:F.token})).status,404);
+      assert.equal((await api(`/users/${A.id}/measurements/latest`,{token:F.token})).status,403);
+      for(const actor of [A,B,V]) for(const action of ['accept','reject']) {
+        assert.equal((await api(`/access/${pa1.id}`,{method:'PUT',token:actor.token,body:{action}})).status,403,'yalnız davet alıcısı yanıtlar');
+      }
+      const accepted=await api(`/access/${pa1.id}`,{method:'PUT',token:F.token,body:{action:'accept'}});assert.equal(accepted.status,200);
+      assert.equal((await api(`/access/${pa2.id}`,{method:'PUT',token:F.token,body:{action:'reject'}})).json.data.status,'rejected');
+      const reissue=await invite({viewer_id:F.id,profile_ids:[a1,a2]});assert.equal(reissue.status,201);
+      assert.equal(reissue.json.data.unchanged_count,1);assert.equal(reissue.json.data.reissued_count,1);
+      assert.equal(reissue.json.data.permissions[0].accepted_at,accepted.json.data.accepted_at,'seçimde mevcut kabul yeniden onay istemez');
+      assert.equal((await api(`/profiles/${a2}/measurements/latest`,{token:F.token})).status,404);
+      await api(`/me/access/${pa2.id}`,{method:'PUT',token:F.token,body:{action:'accept'}});
+      const repeated=await invite({viewer_id:F.id,profile_ids:[a1,a2]});assert.equal(repeated.status,200);assert.equal(repeated.json.data.unchanged_count,2);
+      assert.equal((await api(`/profiles/${a3}`,{token:F.token})).status,404,'seçilmeyen profil kapalıdır');
+      const pv=(await api(`/profiles/${a1}/access`,{method:'POST',token:A.token,body:{viewer_id:V.id}})).json.data;
+      await api(`/access/${pv.id}`,{method:'PUT',token:V.token,body:{action:'accept'}});
+      const pb=(await api('/me/access',{method:'POST',token:B.token,body:{viewer_id:F.id,profile_id:b1}})).json.data;
+      await api(`/access/${pb.id}`,{method:'PUT',token:F.token,body:{action:'accept'}});
+      const incoming=(await api('/me/access',{token:F.token})).json.data;
+      assert.deepEqual(new Set(incoming.incoming.map(p=>p.owner_id)),new Set([A.id,B.id]));assert.equal(incoming.incoming.length,3);assert.equal(incoming.outgoing.length,0);
+      assert.equal((await api('/me/access',{token:V.token})).json.data.incoming.length,1,'başkasının erişim isteği listelenmez');
+      assert.equal((await api('/me/access',{token:A.token})).json.data.outgoing.length,3,'bir sahip birden fazla takipçi destekler');
+      const latestSid=await write(A,a1,d1,75);
+      assert.equal((await api(`/profiles/${a1}/measurements/latest`,{token:F.token})).json.data.measurement.sample_id,latestSid,'aynı JWT yeni gelen canlı veriyi okur');
+      assert.equal((await api(`/profiles/${a1}/measurements`,{token:F.token})).json.data.pagination.total,2);
+      assert.equal((await api(`/users/${A.id}/measurements`,{token:F.token})).json.data.pagination.total,3);
+      assert.equal((await api(`/users/${B.id}/measurements`,{token:F.token})).json.data.pagination.total,1,'bir takipçi birden fazla sahibin verisini okur');
+      const event=async(u,d,key)=>(await api(`/me/devices/${d}/events`,{method:'POST',token:u.token,body:{event_key:key,event_type:'manual_sos',detected_at:iso(),activity_code:'rest'}})).json.data.event;
+      const ea1=await event(A,d1,'ACCESS-EA1'),ea2=await event(A,d2,'ACCESS-EA2'),eb=await event(B,db,'ACCESS-EB');
+      assert.equal((await api(`/events/${ea1.id}`,{token:F.token})).status,200);
+      assert.equal((await api(`/profiles/${a1}/events`,{token:F.token})).json.data.events[0].id,ea1.id);
+      const bytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==','base64');
+      const fd=new FormData();fd.append('photo',new Blob([bytes],{type:'image/png'}),'access.png');
+      assert.equal((await fetch(`${baseUrl}/profiles/${a1}/photo`,{method:'PUT',headers:{Authorization:`Bearer ${A.token}`},body:fd})).status,200);
+      const photo=await fetch(`${baseUrl}/profiles/${a1}/photo`,{headers:{Authorization:`Bearer ${F.token}`}});assert.equal(photo.status,200);assert.match(photo.headers.get('cache-control'),/no-store/);
+      const warm=await fetch(`${baseUrl}/profiles/${a1}/measurements/latest`,{headers:{Authorization:`Bearer ${F.token}`}});assert.equal(warm.status,200);assert.match(warm.headers.get('cache-control'),/no-store/);assert.match(warm.headers.get('vary'),/Authorization/i);
+      const etag=warm.headers.get('etag');
+      assert.equal((await api(`/access/${pb.id}`,{method:'DELETE',token:A.token})).status,403,'başka sahibin ilişkisi iptal edilemez');
+      assert.equal((await api(`/access/${pa1.id}`,{method:'DELETE',token:V.token})).status,403,'başka takipçinin ilişkisi iptal edilemez');
+      assert.equal((await api(`/access/${pa1.id}`,{method:'DELETE',token:A.token})).status,200);
+      // Aynı JWT; yeniden giriş/yenileme gerekmeksizin tüm profil okumaları kapanır.
+      for(const suffix of ['','/measurements/latest','/measurements','/summary','/thresholds','/events','/photo']) {
+        assert.equal((await api(`/profiles/${a1}${suffix}`,{token:F.token})).status,404,suffix);
+      }
+      assert.equal((await api(`/events/${ea1.id}`,{token:F.token})).status,404);
+      const conditional=await fetch(`${baseUrl}/profiles/${a1}/measurements/latest`,{headers:{Authorization:`Bearer ${F.token}`,...(etag?{'If-None-Match':etag}:{})}});assert.equal(conditional.status,404);assert.match(conditional.headers.get('cache-control'),/no-store/);
+      assert.deepEqual(new Set((await api('/profiles',{token:F.token})).json.data.profiles.map(p=>p.id)),new Set([a2,b1]));
+      const union=(await api(`/users/${A.id}/measurements`,{token:F.token})).json.data;
+      assert.equal(union.pagination.total,1);assert.equal(union.measurements[0].profile_id,a2);
+      const live=(await api(`/users/${A.id}/measurements/latest`,{token:F.token})).json.data;assert.equal(live.measurement.sample_id,a2sid);assert.equal(live.last_valid.heart_rate_bpm.value,90);
+      const summary=(await api(`/users/${A.id}/summary`,{token:F.token})).json.data;assert.equal(summary.latest_measurement.profile_id,a2);assert.equal(summary.device.id,d2);assert.equal(summary.active_event_count,1);
+      assert.deepEqual((await api(`/users/${A.id}/events`,{token:F.token})).json.data.events.map(e=>e.id),[ea2.id]);
+      assert.equal((await api(`/users/${A.id}/thresholds?profile_id=${a1}`,{token:F.token})).status,404);
+      assert.equal((await api(`/users/${A.id}/thresholds`,{token:F.token})).status,200,'kalan izinli profil eşiği okunur');
+      assert.equal((await api(`/profiles/${a1}/measurements/latest`,{token:V.token})).status,200,'diğer takipçinin ayrı izni etkilenmez');
+      assert.equal((await api(`/access/${pa2.id}`,{method:'DELETE',token:F.token})).status,200,'takipçi kendi ilişkisini bırakabilir');
+      for(const path of ['measurements/latest','measurements','summary','thresholds','events']) assert.equal((await api(`/users/${A.id}/${path}`,{token:F.token})).status,403,path);
+      assert.equal((await api(`/events/${ea2.id}`,{token:F.token})).status,404);
+      assert.equal((await api(`/profiles/${b1}/measurements/latest`,{token:F.token})).status,200,'diğer hesap izni korunur');
+      await api(`/me/access/${pb.id}`,{method:'DELETE',token:F.token});
+      assert.deepEqual((await api('/profiles',{token:F.token})).json.data.profiles,[]);
+      assert.equal((await api(`/events/${eb.id}`,{token:F.token})).status,404);
+      assert.ok((await api('/me/access',{token:F.token})).json.data.incoming.every(p=>p.status==='revoked'),'kendi izin tarihçesi görünür kalır');
+      const retry=await invite({viewer_id:F.id,profile_ids:[a1]});assert.equal(retry.json.data.permissions[0].status,'pending');
+      assert.equal((await api(`/profiles/${a1}`,{token:F.token})).status,404,'yeniden davet kabul edilmeden erişim açılmaz');
+      const [acceptRace,revokeRace]=await Promise.all([
+        api(`/access/${pa1.id}`,{method:'PUT',token:F.token,body:{action:'accept'}}),
+        api(`/me/access/${pa1.id}`,{method:'DELETE',token:A.token}),
+      ]);
+      assert.ok([200,409].includes(acceptRace.status));assert.equal(revokeRace.status,200);
+      assert.equal((await api(`/profiles/${a1}/measurements/latest`,{token:F.token})).status,404,'kabul/iptal yarışında iptal edilmiş izin geri dirilmez');
+      const [[final]]=await pool.execute('SELECT status FROM access_permissions WHERE id=?',[pa1.id]);assert.equal(final.status,'revoked');
+    });
+
+    await check('Push: kategoriler, tercihler, izinli alıcı, Android/iOS sözleşmesi, retry, invalid token ve kuyruk kurtarma', async () => {
+      const U=await register('Push Sahibi','push-u@example.com');
+      const F=await register('Push Takipçi','push-f@example.com','follower');
+      const G=await register('İzinsiz Acil Kişi','push-g@example.com','follower');
+      const E=await register('Push Hata Sahibi','push-e@example.com');
+      const profile=async(u,name)=>(await api('/profiles',{method:'POST',token:u.token,body:{first_name:name,last_name:'Push'}})).json.data.profile.id;
+      const a=await profile(U,'A'),b=await profile(U,'B'),ep=await profile(E,'E');
+      const device=async(u,p,code)=>(await api(`/profiles/${p}/devices`,{method:'POST',token:u.token,body:{device_code:code,name:code}})).json.data.device.id;
+      const d=await device(U,a,'PUSH-A'),db=await device(U,b,'PUSH-B'),de=await device(E,ep,'PUSH-E');
+      const invite=(await api(`/profiles/${a}/access`,{method:'POST',token:U.token,body:{viewer_id:F.id}})).json.data;
+      await api(`/access/${invite.id}`,{method:'PUT',token:F.token,body:{action:'accept'}});
+      await api('/me/contacts',{method:'POST',token:U.token,body:{full_name:'İzinsiz kişi',linked_user_id:G.id,priority:1}});
+      const prefs=(u,body)=>api('/me/notification-preferences',{method:body?'PUT':'GET',token:u.token,...(body?{body}:{})});
+      const defaults={...DEFAULT_NOTIFICATION_PREFERENCES};
+      assert.equal((await api('/me/notification-preferences')).status,401);
+      const initial=(await prefs(F)).json.data;assert.equal(initial.warning_enabled,false);assert.equal(initial.user_id,F.id);assert.equal(initial.updated_at,null);
+      assert.equal((await prefs(F,{push_enabled:true})).status,422);
+      assert.equal((await prefs(F,{...defaults,sound_enabled:'true'})).status,422);
+      const scoped=(await prefs(F,{...defaults,user_id:U.id})).json.data;assert.equal(scoped.user_id,F.id);assert.equal((await prefs(U)).json.data.updated_at,null);
+      const reg=async(u,installation,token,platform='android')=>{
+        const r=await api('/me/push-tokens',{method:'POST',token:u.token,body:{provider:'test',platform,installation_id:installation,token}});
+        assert.equal(r.status,201,JSON.stringify(r.json));assert.equal(r.json.data.token,undefined);assert.equal(r.json.data.token_hash,undefined);return r.json.data;
+      };
+      await reg(U,'PUSH-U-INSTALL','TEST-TOKEN-U');
+      const fa=await reg(F,'PUSH-F-ANDROID','TEST-TOKEN-F-A');
+      const fi=await reg(F,'PUSH-F-IOS','TEST-TOKEN-F-I','ios');
+      await reg(G,'PUSH-G-INSTALL','TEST-TOKEN-G');
+      let et=await reg(E,'PUSH-E-INSTALL','TEST-TOKEN-E-1');
+      assert.equal((await reg(E,'PUSH-E-INSTALL','TEST-TOKEN-E-1')).token_version,et.token_version,'aynı token yeniden kaydında kuşak gereksiz artmaz');
+      let key=0,lastE=null;
+      const emit=async(u,dev)=>(await api(`/me/devices/${dev}/events`,{method:'POST',token:u.token,body:{event_key:`PUSH-SOS-${++key}`,event_type:'manual_sos',detected_at:iso(),activity_code:'rest'}})).json.data.event;
+      const notifications=async eid=>(await pool.execute('SELECT n.*,e.profile_id FROM notifications n JOIN events e ON e.id=n.event_id WHERE n.event_id=? ORDER BY n.id',[eid]))[0];
+      const freshE=async()=>{
+        if(lastE)assert.equal((await api(`/me/events/${lastE}`,{method:'PUT',token:E.token,body:{action:'resolve'}})).status,200);
+        const ev=await emit(E,de);lastE=ev.id;return (await notifications(ev.id))[0];
+      };
+      const event=await emit(U,d);const rows=await notifications(event.id);assert.equal(rows.length,2,'yalnız sahibi ve kabul edilmiş profil takipçisi');
+      assert.ok(rows.every(n=>String(n.recipient_user_id)!==G.id && n.channel==='push' && n.recipient_contact_id===null));
+      const nf=rows.find(n=>String(n.recipient_user_id)===F.id);
+      assert.equal(nf.type,'sos');assert.equal(nf.event_type,'manual_sos');assert.equal(nf.severity,'critical');assert.equal(nf.delivery_stage,'emergency');
+      await emit(U,d);assert.equal((await notifications(event.id)).length,2,'aynı açık olay/alıcı/aşama için kayıt çoğalmaz');
+      const noProvider=await processQueuedPushNotifications();assert.equal(noProvider.configured,false);
+      assert.equal((await pool.execute('SELECT attempt_count FROM notifications WHERE id=?',[nf.id]))[0][0].attempt_count,0,'sağlayıcı yokken gönderildi/başarısız uydurulmaz');
+      const calls=[],seen=new Map();
+      const transport={send:async args=>{calls.push(args);if(seen.has(args.idempotencyKey))return seen.get(args.idempotencyKey);const result={ok:true,messageId:`mock-${seen.size+1}`};seen.set(args.idempotencyKey,result);return result;}};
+      const transports=new Map([['test',transport]]);
+      const run=(ids,extra={})=>processQueuedPushNotifications({transports,notificationIds:ids.map(String),...extra});
+      const [r1,r2]=await Promise.all([run(rows.map(n=>n.id)),run(rows.map(n=>n.id))]);
+      assert.equal(r1.sent+r2.sent,3,'sahibin bir ve takipçinin iki kurulumu gönderilir');assert.equal(calls.length,3);assert.equal(seen.size,3,'idempotency anahtarı kurulumlar arasında çakışmaz');
+      await run(rows.map(n=>n.id));assert.equal(calls.length,3,'sent kurulum ikinci kez gönderilmez');
+      const android=calls.find(c=>c.token==='TEST-TOKEN-F-A').payload,ios=calls.find(c=>c.token==='TEST-TOKEN-F-I').payload;
+      assert.equal(android.android.priority,'high');assert.match(android.android.channel_id,/alerts_sound_vibrate/);assert.equal(android.android.visibility,'private');
+      assert.equal(ios.ios.push_type,'alert');assert.equal(ios.ios.priority,10);assert.equal(ios.ios.category,'ULGEN_EVENT');assert.equal(ios.ios.sound,'default');
+      for(const c of calls){assert.ok(Object.values(c.payload.data).every(v=>typeof v==='string'));assert.equal(c.payload.data.event_id,event.id);assert.equal(c.payload.data.route,`/events/${event.id}`);}
+      const list=(await api('/me/notifications',{token:F.token})).json.data.notifications;
+      const view=list.find(n=>n.id===String(nf.id));assert.equal(view.navigation.route,`/events/${event.id}`);assert.equal(view.delivery.sent_count,2);assert.equal(view.delivery.attempt_count,2);
+      assert.ok(!JSON.stringify(list).includes('TEST-TOKEN-F-'));
+      const quiet={...defaults,warning_enabled:true,sound_enabled:false,vibration_enabled:false};await prefs(F,quiet);
+      const config={hr_critical_low_bpm:50,hr_warning_low_bpm:60,hr_warning_high_bpm:100,hr_critical_high_bpm:120,spo2_critical_low_percent:91,spo2_warning_low_percent:95,gsr_warning_delta_pct:10,gsr_high_delta_pct:20,is_enabled:true,activity_id:0,fall_thresholds:{freefall_threshold_mps2:3,impact_threshold_mps2:18,still_std_threshold_mps2:1.4,still_duration_ms:1000}};
+      await api(`/profiles/${a}/thresholds`,{method:'PUT',token:U.token,body:config});
+      let sampleSeq=0;const base=Date.now()-60000;
+      const measure=async extra=>{
+        const sid=`PUSH-M-${++sampleSeq}`;const r=await api('/measurements/batch',{method:'POST',token:U.token,body:{profile_id:a,device_id:d,measurements:[{sample_id:sid,measured_at:new Date(base+sampleSeq*1000).toISOString(),heart_rate:78,spo2:98,gsr_change:5,fall_candidate:0,level:0,activity_code:'rest',...extra}]}});assert.equal(r.json.data.saved_count,1,JSON.stringify(r.json));return sid;
+      };
+      await measure({heart_rate:110,level:1});
+      const [[warning]]=await pool.execute("SELECT * FROM events WHERE user_id=? AND event_type='high_heart_rate' ORDER BY id DESC LIMIT 1",[U.id]);
+      const wr=await notifications(warning.id);assert.equal(wr.length,1,'uyarı tercihi kapalı sahibi almaz, açık takipçi alır');assert.equal(wr[0].type,'warning');assert.equal(wr[0].severity,'warning');
+      const before=calls.length;await run([wr[0].id]);assert.equal(calls.length-before,2);
+      for(const c of calls.slice(before)){assert.equal(c.payload.android.priority,'normal');assert.match(c.payload.android.channel_id,/warnings_silent_still/);assert.equal(c.payload.ios.priority,5);assert.equal(c.payload.ios.sound,null);assert.equal(c.payload.android.vibration_enabled,false);}
+      assert.equal((await api(`/me/notifications/${wr[0].id}/read`,{method:'PUT',token:F.token})).status,200);
+      assert.equal((await api(`/me/notifications/${wr[0].id}/read`,{method:'PUT',token:F.token})).status,200,'okundu idempotent');
+      await prefs(F,{...quiet,fall_enabled:false});
+      await measure({fall_candidate:1});const [[fall]]=await pool.execute("SELECT * FROM events WHERE user_id=? AND event_type='fall' ORDER BY id DESC LIMIT 1",[U.id]);assert.equal((await notifications(fall.id)).length,0,'kategori kapalıysa uyarı açık olsa da düşme push yok');
+      await prefs(F,quiet);await measure({fall_candidate:1,fall_detected:true});
+      const countdown=await notifications(fall.id);assert.equal(countdown.length,1);assert.equal(countdown[0].type,'fall');assert.equal(countdown[0].delivery_stage,'countdown');assert.equal(String(countdown[0].recipient_user_id),U.id);
+      await pool.execute('UPDATE events SET created_at=UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,deadline_at=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE id=?',[fall.id]);
+      await Promise.all([processExpiredPendingEvents(),processExpiredPendingEvents()]);
+      const fallRows=await notifications(fall.id);assert.equal(fallRows.filter(n=>n.delivery_stage==='emergency').length,2);assert.equal(fallRows.find(n=>n.delivery_stage==='countdown').status,'cancelled');
+      await measure({heart_rate:145,level:2});
+      const [[critical]]=await pool.execute("SELECT * FROM events WHERE user_id=? AND event_type='high_heart_rate' ORDER BY id DESC LIMIT 1",[U.id]);assert.ok((await notifications(critical.id)).some(n=>n.type==='critical'));
+      // Kuyrukta beklerken izin iptali: liste/read ve gönderim aynı anda kapsamı yeniden denetler.
+      const followerFall=fallRows.find(n=>n.delivery_stage==='emergency' && String(n.recipient_user_id)===F.id);
+      await api(`/access/${invite.id}`,{method:'DELETE',token:U.token});
+      assert.equal((await api('/me/notifications',{token:F.token})).json.data.notifications.some(n=>n.event_id===fall.id),false);
+      assert.equal((await api(`/me/notifications/${followerFall.id}/read`,{method:'PUT',token:F.token})).status,404);
+      const cc=calls.length;await run([followerFall.id]);assert.equal(calls.length,cc);assert.equal((await pool.execute('SELECT status FROM notifications WHERE id=?',[followerFall.id]))[0][0].status,'cancelled');
+      const other=await emit(U,db);assert.ok((await notifications(other.id)).every(n=>String(n.recipient_user_id)!==F.id),'başka profil izni bildirim vermez');
+      // Kesin geçici hata yalnız bounded backoff sonrasında tekrar denenir.
+      let n=await freshE(),tries=0;const retryCalls=[];
+      const retryMap=new Map([['test',{send:async args=>{retryCalls.push(args);return ++tries===1?{ok:false,code:'UNAVAILABLE',retryable:true}:{ok:true,messageId:'retry-ok'};}}]]);
+      await processQueuedPushNotifications({transports:retryMap,notificationIds:[String(n.id)]});assert.equal(tries,1);
+      await processQueuedPushNotifications({transports:retryMap,notificationIds:[String(n.id)]});assert.equal(tries,1,'backoff atlanmaz');
+      await pool.execute('UPDATE push_deliveries SET next_attempt_at=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE notification_id=?',[n.id]);await pool.execute('UPDATE notifications SET next_attempt_at=NULL WHERE id=?',[n.id]);
+      await processQueuedPushNotifications({transports:retryMap,notificationIds:[String(n.id)]});assert.equal(tries,2);assert.equal(retryCalls[0].idempotencyKey,retryCalls[1].idempotencyKey);
+      assert.equal((await pool.execute('SELECT status FROM notifications WHERE id=?',[n.id]))[0][0].status,'sent');
+      const capped=await freshE();let cappedCalls=0;const capMap=new Map([['test',{send:async()=>{cappedCalls++;return {ok:false,code:'UNAVAILABLE',retryable:true};}}]]);
+      for(let i=0;i<5;i++){
+        await processQueuedPushNotifications({transports:capMap,notificationIds:[String(capped.id)]});
+        if(i<4){await pool.execute('UPDATE push_deliveries SET next_attempt_at=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE notification_id=?',[capped.id]);await pool.execute('UPDATE notifications SET next_attempt_at=NULL WHERE id=?',[capped.id]);}
+      }
+      assert.equal(cappedCalls,5);assert.equal((await pool.execute('SELECT status FROM notifications WHERE id=?',[capped.id]))[0][0].status,'failed');
+      await processQueuedPushNotifications({transports:capMap,notificationIds:[String(capped.id)]});assert.equal(cappedCalls,5,'beş denemeden sonra sınır aşılmaz');
+      // Kesin geçersiz token silinmez: pasiflenir, hassas değerleri temizlenir ve yenileme ile onarılır.
+      n=await freshE();const [[old]]=await pool.execute('SELECT * FROM push_tokens WHERE id=?',[et.id]);
+      await processQueuedPushNotifications({transports:new Map([['test',{send:async()=>({ok:false,code:'UNREGISTERED',invalidToken:true})}]]),notificationIds:[String(n.id)]});
+      let [[token]]=await pool.execute('SELECT * FROM push_tokens WHERE id=?',[et.id]);assert.equal(Number(token.is_active),0);assert.equal(token.token,null);assert.equal(token.token_hash,null);assert.ok(token.invalidated_at);
+      et=await reg(E,'PUSH-E-INSTALL','TEST-TOKEN-E-2');assert.ok(et.token_version>Number(old.token_version));
+      const [late]=await invalidateTokenSnapshot(pool,old,'UNREGISTERED');assert.equal(late.affectedRows,0,'eski callback yeni tokenı silemez');
+      await run([n.id]);assert.equal((await pool.execute('SELECT status FROM notifications WHERE id=?',[n.id]))[0][0].status,'sent');
+      n=await freshE();await processQueuedPushNotifications({transports:new Map([['test',{send:async()=>({ok:false,code:'INVALID_PAYLOAD'})}]]),notificationIds:[String(n.id)]});
+      assert.equal((await pool.execute('SELECT is_active FROM push_tokens WHERE id=?',[et.id]))[0][0].is_active,1,'payload hatası tokenı geçersiz saymaz');
+      et=await reg(E,'PUSH-E-INSTALL','TEST-TOKEN-E-3');assert.equal((await pool.execute('SELECT status FROM notifications WHERE id=?',[n.id]))[0][0].status,'failed','token değişimi payload hatasını otomatik tekrarlamaz');
+      // Timeout sonucu bilinmiyor: token rotasyonu dahil otomatik yeniden gönderim yasaktır.
+      n=await freshE();let timeoutCalls=0;
+      await processQueuedPushNotifications({transports:new Map([['test',{send:async()=>{timeoutCalls++;return new Promise(()=>{});}}]]),notificationIds:[String(n.id)],timeoutMs:100});
+      assert.equal(timeoutCalls,1);assert.equal(Number((await pool.execute("SELECT COUNT(*) c FROM push_attempts a JOIN push_deliveries d ON d.id=a.delivery_id WHERE d.notification_id=? AND a.status='unknown'",[n.id]))[0][0].c),1);
+      et=await reg(E,'PUSH-E-INSTALL','TEST-TOKEN-E-4');const startCalls=calls.length;await run([n.id]);assert.equal(calls.length,startCalls);assert.equal((await pool.execute('SELECT status FROM notifications WHERE id=?',[n.id]))[0][0].status,'failed');
+      const seed=async(n,status='sending',stale=false)=>{
+        const [[t]]=await pool.execute('SELECT * FROM push_tokens WHERE id=?',[et.id]);const claim=crypto.randomBytes(16).toString('hex');
+        const [r]=await pool.execute(`INSERT INTO push_deliveries (notification_id,push_token_id,recipient_user_id,token_version,token_hash,platform,status,attempt_count,claim_id,claimed_at) VALUES (?,?,?,?,?,? ,?,1,?,${stale?'UTC_TIMESTAMP(3)-INTERVAL 2 MINUTE':'UTC_TIMESTAMP(3)'})`,[n.id,t.id,E.id,t.token_version,t.token_hash,t.platform,status,claim]);
+        if(status==='sending')await pool.execute("INSERT INTO push_attempts (delivery_id,claim_id,token_version,attempt_no,status) VALUES (?,?,?,1,'sending')",[r.insertId,claim,t.token_version]);
+        await pool.execute('UPDATE notifications SET status=?,attempt_count=1 WHERE id=?',[status,n.id]);return r.insertId;
+      };
+      n=await freshE();const abandoned=await seed(n,'sending',true);const prevCalls=calls.length;await run([n.id]);assert.equal(calls.length,prevCalls);
+      assert.equal((await pool.execute('SELECT last_error_code FROM push_deliveries WHERE id=?',[abandoned]))[0][0].last_error_code,'AMBIGUOUS_DELIVERY');
+      et=await reg(E,'PUSH-E-INSTALL','TEST-TOKEN-E-5');await run([n.id]);assert.equal(calls.length,prevCalls,'çökme belirsizliği kuşak değişince dirilmez');
+      const recent=await freshE();const recentId=await seed(recent,'sending',false);
+      et=await reg(E,'PUSH-E-INSTALL','TEST-TOKEN-E-RECENT-ROTATION');const beforeRecovery=calls.length;
+      await run([recent.id]);assert.equal(calls.length,beforeRecovery,'bir dakika dolmadan kuşak değişse de göndermiş olabilecek claim tekrarlanmaz');
+      assert.equal((await pool.execute('SELECT status FROM push_attempts WHERE delivery_id=?',[recentId]))[0][0].status,'unknown');
+      assert.equal((await pool.execute('SELECT status FROM notifications WHERE id=?',[recent.id]))[0][0].status,'failed');
+      n=await freshE();const prepared=await seed(n);await prefs(E,{...defaults,push_enabled:false});
+      const [[attempt]]=await pool.execute('SELECT status,completed_at FROM push_attempts WHERE delivery_id=?',[prepared]);assert.equal(attempt.status,'cancelled');assert.ok(attempt.completed_at,'tercih iptali kalıcı günlüğü de kapatır');
+      await prefs(E,defaults);assert.equal((await pool.execute('SELECT status FROM notifications WHERE id=?',[n.id]))[0][0].status,'cancelled','yeniden açma eski iptali diriltmez');
+      n=await freshE();await seed(n,'queued');await api(`/me/push-tokens/${et.id}`,{method:'DELETE',token:E.token});
+      await run([n.id]);assert.equal((await pool.execute('SELECT status FROM notifications WHERE id=?',[n.id]))[0][0].status,'cancelled','pasif kurulum queued kalarak yeni SOSları aç bırakmaz');
+      et=await reg(E,'PUSH-E-INSTALL','TEST-TOKEN-E-6');
+      n=await freshE();await processQueuedPushNotifications({transports:new Map([['other',transport]]),notificationIds:[String(n.id)]});
+      const [[deferred]]=await pool.execute('SELECT next_attempt_at,last_error_code FROM notifications WHERE id=?',[n.id]);assert.ok(deferred.next_attempt_at);assert.equal(deferred.last_error_code,'NO_CONFIGURED_TRANSPORT');
+      // Başka hesaba taşınmış aynı fiziksel token, eski sahibin bekleyen bildirimini alamaz.
+      const shifted=await freshE();await seed(shifted,'queued');
+      assert.equal((await api('/me/push-tokens',{method:'POST',token:U.token,body:{provider:'test',platform:'android',installation_id:'PUSH-E-INSTALL',token:'ATTACKER-DIFFERENT-TOKEN'}})).status,409);
+      await reg(U,'PUSH-E-INSTALL','TEST-TOKEN-E-6');const noLeak=calls.length;await run([shifted.id]);assert.equal(calls.length,noLeak);assert.equal((await pool.execute('SELECT status FROM notifications WHERE id=?',[shifted.id]))[0][0].status,'cancelled');
+      assert.equal((await api(`/me/push-tokens/${et.id}`,{method:'DELETE',token:E.token})).status,403,'eski sahip yeni hesabın tokenını pasifleyemez');
+      // Aynı token farklı installation'a taşındığında eski audit FK korunur.
+      const moved=await reg(U,'PUSH-E-NEW-INSTALL','TEST-TOKEN-E-6');assert.notEqual(moved.id,et.id);
+      const [[retired]]=await pool.execute('SELECT is_active,token FROM push_tokens WHERE id=?',[et.id]);assert.equal(retired.is_active,0);assert.equal(retired.token,null);
+      assert.ok((await pool.execute('SELECT COUNT(*) c FROM push_attempts'))[0][0].c>0);
     });
 
     console.log(`\n🎉 TÜM TESTLER BAŞARIYLA GEÇTİ (${passed}/${passed})`);

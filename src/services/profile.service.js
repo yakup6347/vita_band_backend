@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import { initializeProfileConfig } from './profile-config.service.js';
+import { readableProfile, profileVisibility } from './read-scope.js';
 import fs from 'fs/promises';
 import path from 'path';
 import pool from '../config/db.js';
@@ -135,6 +137,7 @@ export class ProfileService {
         'INSERT INTO profiles (user_id, first_name, last_name, description) VALUES (?, ?, ?, ?)',
         [userId, v.firstName, v.lastName, v.description]
       );
+      await initializeProfileConfig(conn,userId,ins.insertId);
       const [[created]] = await conn.execute('SELECT * FROM profiles WHERE id = ?', [ins.insertId]);
       return created;
     });
@@ -142,19 +145,20 @@ export class ProfileService {
   }
 
   static async list(userId) {
+    const visible = profileVisibility('p.id', 'p.user_id', userId);
     const [rows] = await pool.execute(
-      'SELECT * FROM profiles WHERE user_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC',
-      [userId]
+      `SELECT p.* FROM profiles p WHERE ${visible.sql} ORDER BY p.created_at ASC, p.id ASC`,
+      visible.params
     );
     return {
       profiles: rows.map(formatProfile),
       max_profiles: MAX_PROFILES_PER_USER,
-      remaining_slots: Math.max(0, MAX_PROFILES_PER_USER - rows.length),
+      remaining_slots: Math.max(0, MAX_PROFILES_PER_USER - rows.filter(r => String(r.user_id) === String(userId)).length),
     };
   }
 
   static async get(userId, profileId) {
-    return { profile: formatProfile(await getOwnedRow(pool, userId, profileId)) };
+    return { profile: formatProfile(await readableProfile(userId, profileId)) };
   }
 
   // PUT = tam değiştirme: first_name, last_name ve description anahtarı zorunlu (description null olabilir).
@@ -193,6 +197,7 @@ export class ProfileService {
          WHERE id = ?`,
         [profileId]
       );
+      await conn.execute("UPDATE access_permissions SET status = 'revoked', revoked_at = UTC_TIMESTAMP(3) WHERE profile_id = ? AND status IN ('pending', 'accepted')", [profileId]);
       const [[updated]] = await conn.execute('SELECT * FROM profiles WHERE id = ?', [profileId]);
       return { row: updated, oldKey: current.photo_key };
     });
@@ -263,7 +268,7 @@ export class ProfileService {
   // Fotoğrafın içeriği (en fazla PROFILE_PHOTO_MAX_BYTES). Dosya tamamen okunur; böylece yanıt
   // başlıkları yazılmadan önce tüm hatalar (dosya yok, erişim yok) yakalanır.
   static async getPhoto(userId, profileId) {
-    const row = await getOwnedRow(pool, userId, profileId);
+    const row = await readableProfile(userId, profileId);
     const missing = () => new AppError('Bu profilin fotoğrafı yok.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
     if (!row.photo_key) throw missing();
     try {

@@ -1,3 +1,4 @@
+import { closeCancelledDeliveries } from '../services/notification.queue.js';
 import pool from '../config/db.js';
 import { env } from '../config/env.js';
 import { withTransaction } from '../utils/db.js';
@@ -14,21 +15,17 @@ export const processExpiredPendingEvents = async () => {
 
   try {
     const [candidates] = await pool.execute(
-      `SELECT id, user_id FROM events
-       WHERE status = 'pending' AND deadline_at <= UTC_TIMESTAMP(3)
+      `SELECT id, user_id, profile_id, is_test FROM events
+       WHERE status = 'pending' AND severity = 'critical' AND deadline_at <= UTC_TIMESTAMP(3)
        ORDER BY deadline_at ASC, id ASC
        LIMIT 20`
     );
 
     for (const cand of candidates) {
-      const [contactUsers] = await pool.execute(
-        'SELECT linked_user_id FROM contacts WHERE user_id = ? AND is_active = TRUE AND linked_user_id IS NOT NULL',
-        [cand.user_id]
-      );
-      const userIdsToLock = sortBigIntIds([
-        cand.user_id,
-        ...contactUsers.map((c) => c.linked_user_id),
-      ]);
+      const [allowedViewers] = cand.profile_id!==null && Number(cand.is_test)!==1
+        ? await pool.execute("SELECT DISTINCT viewer_id FROM access_permissions WHERE owner_id=? AND profile_id=? AND status='accepted' AND revoked_at IS NULL",[cand.user_id,cand.profile_id])
+        : [[]];
+      const userIdsToLock = sortBigIntIds([cand.user_id,...allowedViewers.map(v=>v.viewer_id)]);
 
       const didEscalate = await withTransaction(async (conn) => {
         for (const uid of userIdsToLock) {
@@ -38,7 +35,7 @@ export const processExpiredPendingEvents = async () => {
 
         const [rows] = await conn.execute(
           `SELECT * FROM events
-           WHERE id = ? AND status = 'pending' AND deadline_at <= UTC_TIMESTAMP(3)
+           WHERE id = ? AND status = 'pending' AND severity = 'critical' AND deadline_at <= UTC_TIMESTAMP(3)
            FOR UPDATE SKIP LOCKED`,
           [cand.id]
         );
@@ -48,9 +45,10 @@ export const processExpiredPendingEvents = async () => {
         await conn.execute("UPDATE events SET status = 'escalated' WHERE id = ? AND status = 'pending'", [evt.id]);
         await conn.execute(
           `UPDATE notifications SET status = 'cancelled'
-           WHERE event_id = ? AND type = 'countdown' AND status = 'queued'`,
+           WHERE event_id = ? AND delivery_stage = 'countdown' AND status = 'queued'`,
           [evt.id]
         );
+        await closeCancelledDeliveries(conn,{eventId:evt.id},'EVENT_ESCALATED');
         await enqueueEmergencyNotifications(conn, evt);
         return true;
       });

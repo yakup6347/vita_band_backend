@@ -8,12 +8,14 @@ export const unassignDevice = async (conn, deviceId, reason) => {
      WHERE device_id = ? AND unassigned_at IS NULL`,
     [reason, deviceId]
   );
-  await conn.execute('UPDATE devices SET profile_id = NULL, paired_at = NULL WHERE id = ?', [deviceId]);
+  await conn.execute('DELETE FROM device_config_sync WHERE device_id = ?', [deviceId]);
+  await conn.execute('UPDATE devices SET profile_id = NULL, paired_at = NULL, applied_config_version = NULL, active_activity_code = NULL WHERE id = ?', [deviceId]);
 };
 
 // Bilekliği profile atar ve geçmişte yeni bir açık atama başlatır.
 export const assignDevice = async (conn, { deviceId, userId, profileId }) => {
-  await conn.execute('UPDATE devices SET profile_id = ?, paired_at = UTC_TIMESTAMP(3) WHERE id = ?', [profileId, deviceId]);
+  await conn.execute('DELETE FROM device_config_sync WHERE device_id = ?', [deviceId]);
+  await conn.execute('UPDATE devices SET profile_id = ?, paired_at = UTC_TIMESTAMP(3), applied_config_version = NULL, active_activity_code = NULL WHERE id = ?', [profileId, deviceId]);
   await conn.execute('INSERT INTO device_assignments (device_id, user_id, profile_id) VALUES (?, ?, ?)', [
     deviceId,
     userId,

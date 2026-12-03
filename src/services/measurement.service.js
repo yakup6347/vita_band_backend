@@ -1,4 +1,5 @@
 import pool from '../config/db.js';
+import { readScope } from './read-scope.js';
 import { AppError } from '../middlewares/error.middleware.js';
 import {
   ERROR_CODES,
@@ -198,7 +199,7 @@ const validateFlutterBatchItem = (item, now) => {
     return { ok: false, sampleId: null, errors: [{ field: 'item', reason: 'Her öğe bir JSON nesnesi olmalıdır.' }] };
   }
   const rawSampleId =
-    typeof item.sample_id === 'string' && item.sample_id.trim().length > 0 && item.sample_id.trim().length <= 64
+    typeof item.sample_id === 'string' && item.sample_id.trim().length > 0 && [...item.sample_id.trim()].length <= 64
       ? item.sample_id.trim()
       : null;
 
@@ -294,20 +295,21 @@ const isSamePayload = (row, m, profileId) =>
   (row.movement ?? null) === m.movement &&
   toBool(row.wear_detected) === m.wearDetected;
 
-// Sunucunun ölçümden ürettiği yaşamsal değer olayları (endpoint.md §7.2)
-const serverEventTypesFor = (m, t) => {
-  if (!t || Number(t.is_enabled) !== 1 || m.severityLevel !== 2) return [];
-  const types = [];
-  if (m.heartRateValid && t.hr_critical_high_bpm !== null && m.heartRateBpm >= Number(t.hr_critical_high_bpm)) {
-    types.push('high_heart_rate');
+// Geçerli sensörün normale dönmesi ayrı bir gözlemdir; geçersiz/null veri koşulu temizlemez.
+const serverConditionsFor = (m,t) => {
+  const observations = [{eventType:'fall',severity:m.fallDetected === true ? 'critical' : m.fallCandidate ? 'warning' : null}];
+  if (!t || Number(t.is_enabled) !== 1) return observations;
+  const classify = (warn,critical) => critical && m.severityLevel === 2 ? 'critical' : warn ? 'warning' : null;
+  if (m.heartRateValid && t.hr_warning_high_bpm !== null && t.hr_critical_high_bpm !== null) {
+    observations.push({eventType:'high_heart_rate',severity:classify(m.heartRateBpm >= Number(t.hr_warning_high_bpm),m.heartRateBpm >= Number(t.hr_critical_high_bpm))});
   }
-  if (m.heartRateValid && t.hr_critical_low_bpm !== null && m.heartRateBpm < Number(t.hr_critical_low_bpm)) {
-    types.push('low_heart_rate');
+  if (m.heartRateValid && t.hr_warning_low_bpm !== null && t.hr_critical_low_bpm !== null) {
+    observations.push({eventType:'low_heart_rate',severity:classify(m.heartRateBpm < Number(t.hr_warning_low_bpm),m.heartRateBpm < Number(t.hr_critical_low_bpm))});
   }
-  if (m.spo2Valid && t.spo2_critical_low_percent !== null && m.spo2Percent <= Number(t.spo2_critical_low_percent)) {
-    types.push('low_spo2');
+  if (m.spo2Valid && t.spo2_warning_low_percent !== null && t.spo2_critical_low_percent !== null) {
+    observations.push({eventType:'low_spo2',severity:classify(m.spo2Percent <= Number(t.spo2_warning_low_percent),m.spo2Percent <= Number(t.spo2_critical_low_percent))});
   }
-  return types;
+  return observations;
 };
 
 // Ortak ölçüm kaydetme çekirdeği: her iki toplu gönderim ucu aynı kural ve olay mantığını paylaşır.
@@ -360,14 +362,17 @@ const persistMeasurementItem = async (conn, { userId, deviceId, profileId, thres
 
   // 10 dakikadan eski (tamponlanmış) ölçümler olay üretmez
   if (now - m.measuredAt.getTime() <= TIME_RULES.EVENT_FRESHNESS_MS) {
-    for (const eventType of serverEventTypesFor(m, thresholds)) {
-      await EventService.createEvent(conn, {
+    for (const {eventType,severity} of serverConditionsFor(m,thresholds)) {
+      await EventService.observeCondition(conn, {
         userId,
         deviceId,
+        profileId,
+        severity,
+        source: 'server',
         measurementId: ins.insertId,
         eventKey: buildServerEventKey(m.sampleId, eventType),
         eventType,
-        detectedAt: m.measuredAt,
+        observedAt: m.measuredAt,
         activityCode: m.activityCode,
       });
     }
@@ -386,10 +391,10 @@ const touchDeviceLastSeen = async (conn, deviceId, maxMeasured, now) => {
   ]);
 };
 
-const latestValidQuery = (valueCol, validCol) =>
+const latestValidQuery = (valueCol, validCol, scopeSql) =>
   `SELECT m.${valueCol} AS value, m.measured_at
    FROM measurements m JOIN devices d ON m.device_id = d.id
-   WHERE d.user_id = ? AND m.${validCol} = TRUE AND m.${valueCol} IS NOT NULL
+   WHERE ${scopeSql} AND m.${validCol} = TRUE AND m.${valueCol} IS NOT NULL
    ORDER BY m.measured_at DESC, m.id DESC LIMIT 1`;
 
 export class MeasurementService {
@@ -424,9 +429,7 @@ export class MeasurementService {
         throw new AppError('Cihaz bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
       }
       const profileId = deviceNow[0].profile_id;
-      const [thresholdRows] = await conn.execute('SELECT * FROM thresholds WHERE user_id = ? LIMIT 1', [
-        device.user_id,
-      ]);
+      const [thresholdRows] = await conn.execute(profileId === null ? 'SELECT * FROM thresholds WHERE user_id = ? LIMIT 1' : 'SELECT * FROM profile_thresholds WHERE profile_id = ? AND user_id = ? LIMIT 1', profileId === null ? [device.user_id] : [profileId,device.user_id]);
       const thresholds = thresholdRows[0];
 
       const results = [];
@@ -519,7 +522,7 @@ export class MeasurementService {
         );
       }
 
-      const [thresholdRows] = await conn.execute('SELECT * FROM thresholds WHERE user_id = ? LIMIT 1', [userId]);
+      const [thresholdRows] = await conn.execute('SELECT * FROM profile_thresholds WHERE profile_id = ? AND user_id = ? LIMIT 1', [profileId,userId]);
       const thresholds = thresholdRows[0];
 
       const results = [];
@@ -582,9 +585,10 @@ export class MeasurementService {
     });
   }
 
-  static async getLastValidValues(userId) {
+  static async getLastValidValues(userId, scope = {}) {
+    const scoped = readScope(userId, scope);
     const pick = async (valueCol, validCol) => {
-      const [rows] = await pool.execute(latestValidQuery(valueCol, validCol), [userId]);
+      const [rows] = await pool.execute(latestValidQuery(valueCol, validCol, scoped.sql), scoped.params);
       return rows[0] ? { value: toNum(rows[0].value), measured_at: toIsoUtc(rows[0].measured_at) } : null;
     };
     return {
@@ -594,27 +598,29 @@ export class MeasurementService {
     };
   }
 
-  static async getLatestRow(userId) {
+  static async getLatestRow(userId, scope = {}) {
+    const scoped = readScope(userId, scope);
     const [rows] = await pool.execute(
       `SELECT m.* FROM measurements m JOIN devices d ON m.device_id = d.id
-       WHERE d.user_id = ? ORDER BY m.measured_at DESC, m.id DESC LIMIT 1`,
-      [userId]
+       WHERE ${scoped.sql} ORDER BY m.measured_at DESC, m.id DESC LIMIT 1`,
+      scoped.params
     );
     return rows[0];
   }
 
-  static async getLatestMeasurement(userId) {
-    const latest = await this.getLatestRow(userId);
+  static async getLatestMeasurement(userId, scope = {}) {
+    const latest = await this.getLatestRow(userId, scope);
     return {
       measurement: latest ? formatMeasurement(latest) : null,
-      last_valid: await this.getLastValidValues(userId),
+      last_valid: await this.getLastValidValues(userId, scope),
     };
   }
 
-  static async getMeasurementHistory(userId, query = {}) {
+  static async getMeasurementHistory(userId, query = {}, scope = {}) {
     const { page, limit, offset } = parsePagination(query);
-    const where = ['d.user_id = ?'];
-    const params = [userId];
+    const scoped = readScope(userId, scope);
+    const where = [scoped.sql];
+    const params = [...scoped.params];
 
     const parseDate = (name) => {
       const d = new Date(query[name]);
@@ -662,18 +668,20 @@ export class MeasurementService {
     };
   }
 
-  static async getHealthSummary(userId) {
-    const latest = await this.getLatestRow(userId);
+  static async getHealthSummary(userId, scope = {}) {
+    const deviceScope = readScope(userId, scope, { owner: 'd.user_id', profile: 'd.profile_id' });
+    const eventScope = readScope(userId, scope, { owner: 'e.user_id', profile: 'e.profile_id' });
+    const latest = await this.getLatestRow(userId, scope);
     const [deviceRows] = await pool.execute(
       `SELECT id, name, battery_level, active_activity_code, last_seen_at, created_at, updated_at
-       FROM devices WHERE user_id = ? AND is_active = TRUE AND retired_at IS NULL
+       FROM devices d WHERE ${deviceScope.sql} AND is_active = TRUE AND retired_at IS NULL
        ORDER BY last_seen_at IS NULL, last_seen_at DESC, id DESC LIMIT 1`,
-      [userId]
+      deviceScope.params
     );
     const [[{ active_count: activeCount }]] = await pool.execute(
-      `SELECT COUNT(*) AS active_count FROM events
-       WHERE user_id = ? AND is_test = FALSE AND status IN ('pending', 'escalated')`,
-      [userId]
+      `SELECT COUNT(*) AS active_count FROM events e
+       WHERE ${eventScope.sql} AND is_test = FALSE AND status IN ('pending', 'escalated')`,
+      eventScope.params
     );
     const dev = deviceRows[0];
 
@@ -697,7 +705,7 @@ export class MeasurementService {
             received_at: toIsoUtc(latest.received_at),
           }
         : null,
-      last_valid: await this.getLastValidValues(userId),
+      last_valid: await this.getLastValidValues(userId, scope),
       device: dev
         ? {
             id: toStringId(dev.id),

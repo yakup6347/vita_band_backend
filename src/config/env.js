@@ -49,5 +49,8 @@ export const env = {
   ENABLE_PHOTO_CLEANUP: process.env.ENABLE_PHOTO_CLEANUP !== 'false',
   // Hesaplar arası bileklik devri kodunun geçerlilik süresi (endpoint.md §15.4)
   DEVICE_TRANSFER_TTL_HOURS: positiveInt('DEVICE_TRANSFER_TTL_HOURS', 24),
+  ENABLE_PUSH_WORKER: process.env.ENABLE_PUSH_WORKER === 'true',
+  PUSH_WORKER_INTERVAL_MS: positiveInt('PUSH_WORKER_INTERVAL_MS',2000),
+  PUSH_SEND_TIMEOUT_MS: positiveInt('PUSH_SEND_TIMEOUT_MS',10000),
   IS_PROD: process.env.NODE_ENV === 'production',
 };

@@ -7,12 +7,13 @@ import {
   DEFAULT_THRESHOLDS,
   ERROR_CODES,
   HTTP_STATUS,
+  MAX_CONFIG_VERSION,
 } from '../constants/index.js';
 import { toBool, toIsoUtc, toNum, toStringId } from '../utils/apiResponse.js';
 import { FieldErrors, readBoolean, readNumber } from '../utils/validation.js';
 
-const THRESHOLD_FIELDS = Object.keys(DEFAULT_THRESHOLDS);
-const FALL_FIELDS = Object.keys(DEFAULT_FALL_THRESHOLD);
+export const THRESHOLD_FIELDS = Object.keys(DEFAULT_THRESHOLDS);
+export const FALL_FIELDS = Object.keys(DEFAULT_FALL_THRESHOLD);
 
 export const formatThreshold = (row) => ({
   user_id: toStringId(row.user_id),
@@ -41,17 +42,21 @@ export const formatFallThreshold = (row, { withVersion = false } = {}) => ({
   updated_at: toIsoUtc(row.updated_at),
 });
 
+const roundedRead = (factor) => (...args) => { const v = readNumber(...args); return v === undefined ? undefined : Math.round(v * factor) / factor; };
+const read2 = roundedRead(100);
+const read4 = roundedRead(10000);
+
 // Firmware validConfig() ile aynı aralıklar (esp32_project/src/main.cpp)
-const validateThresholdBody = (body) => {
+export const validateThresholdBody = (body) => {
   const e = new FieldErrors();
-  const cl = readNumber(e, body, 'hr_critical_low_bpm', { min: 30, max: 220 });
-  const wl = readNumber(e, body, 'hr_warning_low_bpm', { min: 35, max: 220 });
-  const wh = readNumber(e, body, 'hr_warning_high_bpm', { min: 35, max: 180 });
-  const ch = readNumber(e, body, 'hr_critical_high_bpm', { min: 35, max: 220 });
-  const scl = readNumber(e, body, 'spo2_critical_low_percent', { min: 70, max: 100 });
-  const swl = readNumber(e, body, 'spo2_warning_low_percent', { min: 70, max: 100 });
-  const gw = readNumber(e, body, 'gsr_warning_delta_pct', { min: 1, max: 999 });
-  const gh = readNumber(e, body, 'gsr_high_delta_pct', { min: 1, max: 999 });
+  const cl = read2(e, body, 'hr_critical_low_bpm', { min: 30, max: 220 });
+  const wl = read2(e, body, 'hr_warning_low_bpm', { min: 35, max: 220 });
+  const wh = read2(e, body, 'hr_warning_high_bpm', { min: 35, max: 180 });
+  const ch = read2(e, body, 'hr_critical_high_bpm', { min: 35, max: 220 });
+  const scl = read2(e, body, 'spo2_critical_low_percent', { min: 70, max: 100 });
+  const swl = read2(e, body, 'spo2_warning_low_percent', { min: 70, max: 100 });
+  const gw = read2(e, body, 'gsr_warning_delta_pct', { min: 1, max: 999 });
+  const gh = read2(e, body, 'gsr_high_delta_pct', { min: 1, max: 999 });
   const isEnabled = readBoolean(e, body, 'is_enabled');
 
   if (![cl, wl, wh, ch].includes(undefined) && !(cl < wl && wl < wh && wh < ch)) {
@@ -77,12 +82,12 @@ const validateThresholdBody = (body) => {
   };
 };
 
-const validateFallBody = (body) => {
+export const validateFallBody = (body) => {
   const e = new FieldErrors();
-  const ff = readNumber(e, body, 'freefall_threshold_mps2', { min: 0.5, max: 5.0 });
-  const imp = readNumber(e, body, 'impact_threshold_mps2', { min: 5.0, max: 60.0 });
-  const still = readNumber(e, body, 'still_std_threshold_mps2', { min: 0.1, max: 5.0 });
-  const ms = readNumber(e, body, 'still_duration_ms', { min: 300, max: 5000, integer: true });
+  const ff = read4(e, body, 'freefall_threshold_mps2', { min: 0.5, max: 5.0 });
+  const imp = read4(e, body, 'impact_threshold_mps2', { min: 5.0, max: 60.0 });
+  const still = read4(e, body, 'still_std_threshold_mps2', { min: 0.1, max: 5.0 });
+  const ms = read4(e, body, 'still_duration_ms', { min: 300, max: 5000, integer: true });
   if (ff !== undefined && imp !== undefined && !(imp > ff)) {
     e.add('impact_threshold_mps2', 'impact_threshold_mps2 > freefall_threshold_mps2 olmalıdır.');
   }
@@ -127,9 +132,32 @@ export const ensureUserConfig = async (conn, userId) => {
 
 // Kullanıcı başına tek ayar sürümü: thresholds.config_version. Her PUT bir artırır.
 const bumpConfigVersion = async (conn, userId) => {
-  await conn.execute('UPDATE thresholds SET config_version = config_version + 1 WHERE user_id = ?', [userId]);
+  const [r] = await conn.execute('UPDATE thresholds SET config_version = config_version + 1 WHERE user_id = ? AND config_version < ?', [userId, MAX_CONFIG_VERSION]);
+  if (!r.affectedRows) throw new AppError('Ayar sürümü üst sınırda.', HTTP_STATUS.CONFLICT, ERROR_CODES.CONFLICT);
   const [[row]] = await conn.execute('SELECT config_version FROM thresholds WHERE user_id = ?', [userId]);
   return Number(row.config_version);
+};
+
+export const buildDeviceConfig = (t, f, activityCode) => {
+  const n = (x) => String(Number(x));
+  const mps2 = (x) => (Number.isInteger(Number(x)) ? Number(x).toFixed(1) : String(Number(x)));
+  const activityId = ACTIVITY_CODES.indexOf(activityCode);
+
+  return {
+    activity_code: activityCode,
+    activity_id: activityId,
+    config_version: Number(t.config_version),
+    ble_commands: [
+      'BEGIN',
+      `ACT,${activityId}`,
+      `HR,${n(t.hr_critical_low_bpm)},${n(t.hr_warning_low_bpm)},${n(t.hr_warning_high_bpm)},${n(t.hr_critical_high_bpm)}`,
+      `O2,${n(t.spo2_critical_low_percent)},${n(t.spo2_warning_low_percent)}`,
+      `GS,${n(t.gsr_warning_delta_pct)},${n(t.gsr_high_delta_pct)}`,
+      `F1,${mps2(f.freefall_threshold_mps2)},${mps2(f.impact_threshold_mps2)}`,
+      `F2,${mps2(f.still_std_threshold_mps2)},${n(f.still_duration_ms)}`,
+      'COMMIT',
+    ],
+  };
 };
 
 export class ThresholdService {
@@ -217,24 +245,6 @@ export class ThresholdService {
       );
     }
 
-    const n = (x) => String(Number(x));
-    const mps2 = (x) => (Number.isInteger(Number(x)) ? Number(x).toFixed(1) : String(Number(x)));
-    const activityId = ACTIVITY_CODES.indexOf(activityCode);
-
-    return {
-      activity_code: activityCode,
-      activity_id: activityId,
-      config_version: Number(t.config_version),
-      ble_commands: [
-        'BEGIN',
-        `ACT,${activityId}`,
-        `HR,${n(t.hr_critical_low_bpm)},${n(t.hr_warning_low_bpm)},${n(t.hr_warning_high_bpm)},${n(t.hr_critical_high_bpm)}`,
-        `O2,${n(t.spo2_critical_low_percent)},${n(t.spo2_warning_low_percent)}`,
-        `GS,${n(t.gsr_warning_delta_pct)},${n(t.gsr_high_delta_pct)}`,
-        `F1,${mps2(f.freefall_threshold_mps2)},${mps2(f.impact_threshold_mps2)}`,
-        `F2,${mps2(f.still_std_threshold_mps2)},${n(f.still_duration_ms)}`,
-        'COMMIT',
-      ],
-    };
+    return buildDeviceConfig(t, f, activityCode);
   }
 }

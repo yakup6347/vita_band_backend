@@ -29,12 +29,13 @@ const diff = (a, b, p = '') => {
 const [[u]] = await pool.query("SELECT id FROM users WHERE email='meryem@example.com'");
 const [[v]] = await pool.query("SELECT id FROM users WHERE email='ahmet@example.com'");
 const [[pu]] = await pool.query("SELECT u.id, MIN(p.id) pid FROM users u JOIN profiles p ON p.user_id = u.id AND p.deleted_at IS NULL WHERE u.email='profil@example.com' GROUP BY u.id");
+const [[ev]] = await pool.query('SELECT MIN(id) id FROM events WHERE user_id = ?', [u.id]);
 const tok = (id) => generateToken({ userId: String(id) });
 const s = http.createServer(app); await new Promise(r => s.listen(0, '127.0.0.1', r));
 const b = `http://127.0.0.1:${s.address().port}/api/v1`;
 let bad = 0;
 for (const [p, ex] of Object.entries(examples)) {
-  const url = p.replace(':activity_code', 'slow_walk').replace('{profile_id}', pu.pid);
+  const url = p.replace(':activity_code', 'slow_walk').replace('{profile_id}', pu.pid).replace('{event_id}', ev.id);
   const token = p.startsWith('/profiles') ? tok(pu.id) : p === '/me/notifications' || p === '/me/access' ? tok(v.id) : tok(u.id);
   const r = await fetch(b + url, { headers: { Authorization: 'Bearer ' + token } }); const j = await r.json();
   const d = diff(shape(ex.data), shape(j.data));
@@ -44,3 +45,4 @@ for (const [p, ex] of Object.entries(examples)) {
 }
 console.log(`\n${Object.keys(examples).length} uç karşılaştırıldı, uyumsuz: ${bad}`);
 s.close(); await pool.end();
+if (bad) process.exitCode = 1;

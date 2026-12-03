@@ -60,7 +60,13 @@ export const readBoolean = (errors, body, field, { index, optional = false } = {
 export const readString = (errors, body, field, { min = 1, max, index, optional = false } = {}) => {
   const v = body?.[field];
   if ((v === undefined || v === null) && optional) return null;
-  if (typeof v !== 'string' || v.trim().length < min || (max !== undefined && v.trim().length > max)) {
+  // Eşleşmemiş UTF-16 surrogate UTF-8 yazımında değişir; sample_id tekrar kontrolünü bozabilir.
+  if (typeof v === 'string' && /[\uD800-\uDFFF]/u.test(v)) {
+    errors.add(field, 'Geçerli Unicode metni olmalıdır.', index);
+    return undefined;
+  }
+  const length = typeof v === 'string' ? [...v.trim()].length : 0;
+  if (typeof v !== 'string' || length < min || (max !== undefined && length > max)) {
     errors.add(field, `${min}-${max ?? '∞'} karakterlik metin olmalıdır.`, index);
     return undefined;
   }

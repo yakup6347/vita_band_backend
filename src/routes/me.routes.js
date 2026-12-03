@@ -22,6 +22,8 @@ router.put('/access/:id', AccessController.respondToAccess);
 router.delete('/access/:id', AccessController.revokeAccess);
 router.post('/push-tokens', PushTokenController.register);
 router.delete('/push-tokens/:id', PushTokenController.deactivate);
+router.get('/notification-preferences', NotificationController.getPreferences);
+router.put('/notification-preferences', NotificationController.putPreferences);
 router.get('/notifications', NotificationController.listMyNotifications);
 router.put('/notifications/:id/read', NotificationController.markAsRead);
 

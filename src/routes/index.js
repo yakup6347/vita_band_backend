@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import accessRoutes from './access.routes.js';
+import eventRoutes from './event.routes.js';
 import authRoutes from './auth.routes.js';
 import meRoutes from './me.routes.js';
 import userRoutes from './user.routes.js';
@@ -14,14 +16,16 @@ router.get('/health', (_req, res) => {
     res,
     {
       status: 'ok',
-      project: 'ÜLGEN Backend API v1.7 (Node.js + Pure JS + MySQL)',
-      version: '1.7.0',
+      project: 'ÜLGEN Backend API v1.12 (Node.js + Pure JS + MySQL)',
+      version: '1.12.0',
       timestamp: new Date().toISOString(),
     },
     'Servis sağlıklı.'
   );
 });
 
+router.use('/access',accessRoutes);
+router.use('/events',eventRoutes);
 router.use('/auth', authRoutes);
 router.use('/me', meRoutes);
 router.use('/users', userRoutes);

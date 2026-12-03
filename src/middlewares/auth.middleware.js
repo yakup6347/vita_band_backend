@@ -5,6 +5,9 @@ import { ERROR_CODES, HTTP_STATUS } from '../constants/index.js';
 
 // Bearer JWT ile kullanıcı doğrulama. Kullanıcı kimliği yalnızca token'dan alınır.
 export const authenticateUser = async (req, res, next) => {
+  // İzin iptalinden sonraki okumalar yetki denetimini atlayan HTTP önbelleğinden gelmemeli.
+  res.set('Cache-Control','private, no-store');
+  res.vary('Authorization');
   const authHeader = req.headers.authorization;
 
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -161,6 +164,7 @@ export const authorizeOwnerOrViewer = (paramName = 'id') => {
         `SELECT p.id
          FROM access_permissions p
          JOIN users owner_u ON p.owner_id = owner_u.id
+         JOIN profiles rp ON rp.id = p.profile_id AND rp.user_id = p.owner_id AND rp.deleted_at IS NULL
          WHERE p.owner_id = ?
            AND p.viewer_id = ?
            AND p.status = 'accepted'

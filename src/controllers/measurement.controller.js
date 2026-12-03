@@ -25,7 +25,7 @@ export class MeasurementController {
 
   static async getLatest(req, res, next) {
     try {
-      const data = await MeasurementService.getLatestMeasurement(targetUserId(req));
+      const data = await MeasurementService.getLatestMeasurement(targetUserId(req), { viewerId: req.user.id });
       return sendSuccess(res, data, 'Son ölçüm getirildi.');
     } catch (error) {
       return next(error);
@@ -34,7 +34,7 @@ export class MeasurementController {
 
   static async getHistory(req, res, next) {
     try {
-      const data = await MeasurementService.getMeasurementHistory(targetUserId(req), req.query || {});
+      const data = await MeasurementService.getMeasurementHistory(targetUserId(req), req.query || {}, { viewerId: req.user.id });
       return sendSuccess(res, data, 'Ölçüm geçmişi getirildi.');
     } catch (error) {
       return next(error);
@@ -43,7 +43,7 @@ export class MeasurementController {
 
   static async getSummary(req, res, next) {
     try {
-      const data = await MeasurementService.getHealthSummary(targetUserId(req));
+      const data = await MeasurementService.getHealthSummary(targetUserId(req), { viewerId: req.user.id });
       return sendSuccess(res, data, 'Sağlık özeti getirildi.');
     } catch (error) {
       return next(error);

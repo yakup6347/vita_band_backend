@@ -1,9 +1,136 @@
 # ÜLGEN Backend — Geliştirme Durumu ve Devir Notu
 
 > Bu dosya, çalışmanın başka bir sohbette kaldığı yerden sürdürülebilmesi için hazırlandı.
-> Son güncelleme: 2026-12-03 15:20 · Kod sürümü: **1.7.0** · Gerçek DB'ler: v2 + geçişler **003–006** (`007` henüz uygulanmadı)
+> Son güncelleme: 2026-12-03 (yeni cihazda devam) · Kod sürümü: **1.12.0** · Bu cihazdaki DB'ler: v2 + geçişler **003–011**
 >
-> **Yeni sohbete başlarken:** Bu dosyayı ve `endpoint.md`'yi okuyun; sonra **"6. Son durum → Hemen yapılacaklar"** bölümünden devam edin. Adım 5 yarıda kaldı (kod ve testler hazır, güvenlik incelemesi ve gerçek DB geçişi bekliyor).
+> **Yeni sohbete başlarken:** Bu dosyayı ve endpoint.md dosyasını okuyun. Adım 1–9 tamam. Adım 10 backend ve bağımsız inceleme tamam; izole MySQL üzerinde 25/25 test ve 21/21 API sözleşmesi geçti. 011 iki gerçek DB üzerinde uygulandı (24 tablo); gerçek ulgen_test üzerinde 25/25 test ve 21/21 sözleşme doğrulandı. Sağlayıcı seçilmedi; gerçek Android/iOS teslim testleri bekliyor. Adım 10 bütünüyle tamamlandı sayılmamalı.
+
+---
+
+## Güncel çalışma — Adım 10: Push bildirimleri (v1.12)
+
+**Backend, gerçek DB geçişi ve otomatik doğrulama tamamlandı; sağlayıcı/cihaz doğrulaması bekliyor.**
+
+- [x] Notification.type: sos/fall/critical/warning; event_type ve severity anlık görüntüsü; countdown/emergency/warning ayrı delivery_stage.
+- [x] event_id/profile_id ve event_detail navigasyonu; güncel yetkiyle listeleme/okundu kontrolü.
+- [x] Sahip ve yalnız kabul edilmiş olay profili takipçileri; test/countdown yalnız sahip. Acil kişi kaydı tek başına alıcı yetkisi vermez; yeni SMS yok.
+- [x] Olay/alıcı/aşama/kanal benzersizliği; her kurulum için ayrı teslim anahtarı. Birden çok Android/iOS kurulumuna gönderim.
+- [x] GET/PUT /api/v1/me/notification-preferences: push, sos, fall, critical, warning, sound, vibration boolean tercihleri. Warning varsayılan kapalı; diğerleri açık. Kapatma bekleyen gönderimi iptal eder.
+- [x] Kalıcı push_deliveries ve push_attempts; kesin geçici hata için en fazla 5 deneme; token yenileme, kuşak kontrolü, geçersiz ham token temizliği. Zaman aşımı/çökme sonrası belirsiz gönderim, token değişse bile otomatik tekrarlanmaz.
+- [x] Sağlayıcıdan bağımsız Android/iOS payload sözleşmesi; varsayılan kapalı işçi ve boş adaptör kayıt defteri. Gerçek sağlayıcıya gönderim yapılmadı.
+- [x] İzole MySQL 3308 ulgen_review_test: **25/25** entegrasyon ve **21/21** API sözleşmesi; eski 010 verisinden 011 dönüşüm testi başarılı. Tarihi kimlikler, eski aşamalar, nullable bilinmeyen tarihler, duplicate arşivi, yetkisiz/SMS/süresi dolmuş kuyruk iptali ve belirsiz eski sending korunması doğrulandı.
+- [x] Bağımsız güvenlik incelemesi kapandı: kurulum başına anahtar, pasif token kuyruğu, token yenileme ile belirsiz gönderim tekrarı ve yetki iptali düzeltmeleri test edildi. Kalan backend bulgusu yok.
+- [x] İki gerçek DB 011: **24 tablo**. Gerçek ulgen_test üzerinde **25/25** test ve **21/21** API sözleşmesi başarılı; ayrı geçici UPLOAD_DIR kullanıldı. ulgen üzerinde test çalıştırılmadı.
+- [x] Yedekler: ~/ulgen_yedek/ulgen_20261203_170942.sql ve ulgen_test_20261203_170943.sql.
+- [ ] Sağlayıcı seçimi ve gerçek adaptör bağlantısı.
+- [ ] Fiziksel Android/iOS ön plan/arka plan/kapalı uygulama, sistem izinleri, ses/titreşim, tıklama ve token yenileme testleri. [Kontrol listesi](tests/ANDROID_IOS_PUSH_CHECKLIST.md).
+
+**Sonraki işlem:** Sağlayıcı seçimi ve fiziksel Android/iOS kontrol listesi. Root şifresi ve tokenlar sohbete yazılmaz.
+
+**Sınır:** sent sağlayıcı kabulüdür, cihaz teslim kanıtı değildir. Önceden kabul edilmiş mesaj geri çağrılamaz. Android/iOS sözleşme testleri fiziksel teslim testlerinin yerine geçmez.
+
+---
+
+## Güncel durum — Adım 9: Kullanıcı erişimi ve takip ilişkileri ✅ Tamamlandı (v1.11)
+
+**Kullanıcının verdiği kapsam:**
+
+- Erişim kabul edilince takip edenin canlı ölçümlere erişimini doğrula.
+- Geçmiş ölçüm ve olay erişimini doğrula.
+- İzin iptal edilince bütün ilgili API okumalarını anında engelle.
+- Yalnız davet alıcısı kendi isteklerini kabul/reddedebilsin.
+- Bir kullanıcı birden fazla takipçiye sahip olabilsin; bir takipçi birden fazla kişiyi takip edebilsin.
+- Yalnız seçilen profiller görüntülenebilsin.
+- İstenen yollar: `POST /api/v1/users/{id}/access`, `GET /api/v1/me/access`, `PUT /api/v1/access/{id}`, `DELETE /api/v1/access/{id}`. Önceden mevcut `/me/access`, `/me/access/:id` ve `/profiles/:id/access` yolları korunur.
+
+**Uygulama:**
+
+- `/users/{id}/access` içindeki id veri sahibidir (diğer `/users/:id` yollarıyla aynı). Yalnız token sahibi kendi hesabı adına, monitored rolüyle davet gönderebilir; viewer_id gövdedeki davet alıcısıdır. Başka sahibin hesabı 404; geçersiz kimlik 400; follower yazması 403.
+- `profile_ids` ile 1–5 farklı profil atomik seçilebilir. `profile_id` ile birlikte gönderilemez. Tüm profillerin sahipliği yazmadan önce doğrulanır; geçersiz karma seçim hiçbir kısmi davet bırakmaz. Eski tek-profil yanıt/409 davranışı korunur.
+- Çoklu seçim mevcut pending/accepted kayıtları değiştirmez ve kabulü yeniden istemez; rejected/revoked tekrar pending olur. Yanıtta permissions ve created_count/reissued_count/unchanged_count döner; tümü değişmeden kalmışsa HTTP200, yeni/yeniden davet varsa201.
+- Yeni `/access/:id` PUT/DELETE mevcut controller/service yetkilerini paylaşır. Kabul/ret sadece viewer; iptal owner veya ilgili viewer. Listeler yalnız kendi incoming/outgoing kayıtlarıdır.
+- Canlı okuma mevcut GET latest uçlarından yeni örneklerin sorgulanmasıyla çalışır. Her okumada kabul edilmiş profil izni DB'de kontrol edilir; izin JWT içine sabitlenmez. İptalin başarılı yanıtından sonraki yeni isteklerde aynı JWT ile erişim kesilir; önceden alınan veriyi istemciden geri silme iddiası yoktur.
+- Kimlik doğrulamalı API yanıtları ve profil fotoğrafı `Cache-Control: private, no-store` ve `Vary: Authorization` kullanır. İstemci iptalde ekranındaki eski veriyi temizlemelidir; sağlık verileri HTTP cache'den yetki kontrolü atlanarak yeniden kullanılmamalı.
+- Grup24: iki sahip/iki takipçi, çoklu seçim ve atomiklik, alıcı dışındaki ret/kabul yasağı, yeni canlı örnek, geçmiş/olay detayı, profil/legacy birleşim/son geçerli değer/özet/cihaz/eşik/fotoğraf kapsamı, aynı JWT ile kısmi/tam iptal, başka takipçi/hesap izinlerinin korunması, kabul/iptal yarışı ve conditional GET kontrolleri.
+- Şema mevcut 010'dur; yeni SQL geçişi/root işlemi yok. Bağımsız inceleme yeni bulgu bildirmedi. Önce izole MySQL 9.4/3308 üzerinde **24/24**, ardından gerçek **ulgen_test** üzerinde **24/24** entegrasyon ve **20/20** sözleşme doğrulandı; `git diff --check` temiz. Paket/API/Swagger/endpoint.md v1.11, README güncel. **Adım 9 tamamlandı.**
+
+---
+
+## Önceki kapanış — Adım 8 (v1.10, 010)
+
+- Kullanıcı Adım 8'e devam onayı verdi. Olaylara önem (`warning`/`critical`), açıklama, son anormal gözlem ve koşul bitişi eklendi. Profil bağı Adım 6'da vardı; tekrar eklenmedi. SOS zaten `manual_sos` olarak vardı; korunuyor.
+- `010_event_lifecycle.sql`: olay alanları ve nullable warning deadline; `event_conditions` dönem/zaman imleci; `event_ingestions` kalıcı kaynak anahtarları. Mevcut kimlik/durum/deadline/ölçüm bağı/tarih korunur; eski olaylar önceki kritik davranışla taşınır, bilinmeyen açıklama/koşul bitişi null kalır. Son kapalı olayın koşulu kendiliğinden bitmiş sayılmaz.
+- `GET /events/:eventId` sahibi veya halen izinli profil takipçisine olay detayı verir. `GET /profiles/:profileId/events` ve eski liste uçları `event_type`, `status`, `severity`, `start_date`, `end_date`, `page`, `limit` filtrelerini destekler. Geçersiz takvim/filtre/dizi/ters aralık/taşan sayfalama 400. Yetkisiz detay ve profil 404. Sahip silinmiş/profilsiz eski olaylarını okuyabilir; takipçi okuyamaz.
+- Ölçüm değerlendirmesi profil eşikleriyle high/low HR ve low SpO2 warning üretir; kritik için sensör kritik eşiği ve önceki firmware kalıcılık sözleşmesindeki level=2 birlikte gerekir. Level tek başına olay üretmez. high_stress otomatik geri eklenmedi (eski karar korunuyor). fall_candidate warning; fall_detected veya telefon fall critical. SOS doğrudan escalated.
+- Warning geri sayım/bildirim üretmez. Aynı koşul kritikleşince aynı ID'de sunucu geri sayımı başlar; paketler deadline'ı uzatmaz, dönem boyunca en yüksek önem korunur. Kapatılmış warning kritikleşirse aynı ID'de yeniden alarm açılır; kapatılmış critical devam eden koşulla tekrar açılmaz.
+- Fiziksel koşul normalleşmesi kullanıcı kapatmasından ayrıdır. Geçerli normal sensör condition_cleared_at yazar; geçersiz/null sensör temizlemez. Normalleşmiş warning otomatik resolved olur. Kritik alarm tek normal sensör paketiyle iptal edilmez; kullanıcı/worker süreci korunur. Sonraki yeni anormal dönem yeni ID'dir. SOS çözüldükten sonraki yeni düğme anahtarı yeni çağrı açabilir.
+- Zaman imleci profil/tür/test alanında (profilsiz cihazda cihaz/tür/test) özgün gözlem zamanıyla ilerler. Eski ölçüm saklanır ama koşulu değiştirmez; eşit zamanda önem yükseltilebilir, anormal gözlem normalle ezilmez. İleri saatli farklı örnekler now'a kırpılıp aynı zamana çökertilmez; mevcut en fazla 5 dk ileri toleransı korunur. Geri sayım daima sunucu kabul/kritikleşme zamanından başlar. 10 dk'dan eski ölçüm alarm açmaz veya koşulu temizlemez.
+- Kalıcı aliases: Birleştirilmiş farklı telefon anahtarları dahil her cihaz+anahtar ilk olaya bağlı kalır; iyileşme veya kapanış sonrası replay yeni alarm oluşturmaz. Yeni telefon payload hash'i tür/zaman/aktivite/ölçüm/açıklama değişimini 409 ile reddeder; eski migration kayıtlarında hash bilinmez, tür doğrulanır. Anahtarlar binary/case-sensitive; srv- öneki yeni telefon kayıtlarında ayrılmıştır. İlgili ölçüm gönderilmişse bulunmalı (422) ve güncel profile ait olmalı (409); aynı mevcut isteğin taşıma sonrası tekrarı ilk olayı döndürür.
+- Deadline sonrası pending critical cancel ve resolve 409; worker gecikmesiyle denetim aşılamaz. Kontrol kullanıcı/olay kilidinden sonra DB saatiyle yapılır. Terminal kullanıcı işlemi tüm queued bildirimleri kapatır. Worker yalnız severity=critical expired pending alır; paralel worker alıcı bildirimlerini çoğaltmaz. FCM/SMS sağlayıcı gönderimi hâlâ ayrı açık iştir.
+- Bağımsız alt ajan incelemesindeki P2 Unicode anahtar collation bulgusu düzeltildi: events ve event_ingestions aynı utf8mb4_0900_bin kullanır. Eski tam srv- telefon anahtarı çakışması için sunucu rastgele yeni anahtar fallback'i de eklendi. Son tekrar incelemelerde ek bulgu yok.
+- İzole MySQL 9.4/3308: **23/23** entegrasyon, **20/20** sözleşme. Grup 23: uyarı/critical aynı ID, tek timer, ack/koşul ayrımı, normalleşme/yeni dönem, null/eski/eşit/ileri saatli veriler, takip yetkisi, deadline, paralel worker, SOS, kalıcı replay, farklı payload, ölçüm/profil bağları, Unicode ve legacy srv- çakışma regresyonları.
+- `tests/event-lifecycle-migration.check.mjs`: ayrı geçici DB'de schema+003–009→010; kimlik/durum/zaman/ölçüm bağı, bilinmeyen açıklama/iyileşme, son kapalı dönem, özgün ileri saatli tarih, alias/binary anahtar/FK/timer CHECK kontrolleri başarılı.
+- Paket/API/Swagger 1.10, endpoint.md §7 ve README'ler güncel. Kullanıcı `setup_local.sh` ile **010** geçişini gerçek **ulgen ve ulgen_test** üzerine uyguladı. Her iki DB **21 tablo**, son geçiş **010_event_lifecycle**. Yedekler: `/Users/meryemiraygul/ulgen_yedek/ulgen_20261203_162834.sql` ve `ulgen_test_20261203_162834.sql`. Uygulama hesabı eşitlendi. Ardından ajan yalnızca gerçek **ulgen_test** üzerinde **23/23** entegrasyon ve **20/20** sözleşme sonucunu doğruladı. **Planlanan Adım 1–8 tamamlandı.**
+
+---
+
+## Önceki kapanış — Adım 7 (v1.9, 009)
+
+- Kullanıcı Adım 7'ye devam onayı verdi. Uygulanan karar: mevcut hesap eşikleri aktif profillere NULL/sürüm/tarih korunarak başlangıç kopyası olarak taşınır; sonraki profil değişiklikleri bağımsızdır. Yeni profiller hesap başlangıç ayarlarından kopya alır; eski bilinmeyen eşikler otomatik doldurulmaz.
+- `009_profile_thresholds_sync.sql`: `profile_thresholds`, `profile_fall_thresholds`, `device_config_sync`; atama bağlamına birleşik FK için `device_assignments` ek unique indeksi. Eski hesap tabloları geriye uyum/başlangıç şablonu olarak kalır. Mevcut düşme ayarları korunur; eksik aktivite satırları firmware varsayılanıyla tamamlanır. Eski heartbeat `applied_config_version` beyanları geçişte temizlenir; CFG_OK uydurulmaz.
+- `profile-config.service.js`: `GET/PUT /profiles/:id/thresholds` birleşik fizyolojik alanlar + seçili `activity_id` + `fall_thresholds` nesnesi. Profil başına sürüm; tam PUT bir artırır ve eski sync'i kapatır. Diğer aktivite eşikleri korunur. Değerler DB hassasiyetine yuvarlandıktan sonra mantıksal sıralama doğrulanır; üst sürüm sınırı 409/rollback.
+- `GET /profiles/:id/device-config`: yalnızca sahip, seçili aktivite için BLE BEGIN/ACT/HR/O2/GS/F1/F2/COMMIT. NULL veya firmware aralığı dışındaki eski eşikler 409; önce PUT ile düzeltilmeli. `is_enabled` sunucu olay değerlendirmesini yönetir; firmware komut protokolünde enable komutu yoktur.
+- `POST /profiles/:id/thresholds/sync`: sahibi, aktif cihaz ve güncel profil ataması zorunlu. READY, 5 dakika geçerli rastgele `sync_id` üretir. OK/ERR aynı profil/cihaz/atama/sürüm/aktivite/token için kabul edilir. Yalnız READY→OK başarıdır; aynı bitmiş sonuç idempotent; ERR→OK/OK→ERR için yeni READY gerekir. Yeni READY eskisini, PUT eski sürümü, taşıma/ayırma/devir/eski atama token'ı geçersizleştirir.
+- Atama yardımcıları sync ve uygulanmış sürümü/aktiviteyi temizler. Heartbeat `applied_config_version` eski istemci alanını doğrular ama kaydetmez veya başarı üretmez. Onay sonrasında farklı/null aktivite bildirimi eski CFG_OK kaydını siler; eski aktiviteye dönüş başarıyı diriltmez. Profil GET ve heartbeat `config_up_to_date` kontrolü atama/sürüm/aktivite ile bağlı gerçek CFG_OK gerektirir.
+- Eski eşik/konfigürasyon uçları silinmedi: tek erişilebilir aktif profil otomatik seçilir. Birden fazla profilde `?profile_id=...` gerekir (409); farklı profillerin farklı eşikleri tek nesnede birleştirilemez. Başka/izinsiz/silinmiş profil 404. Henüz profili olmayan sahibin eski uçları hesap başlangıç ayarlarıyla çalışır; yakına template açılmaz.
+- Profil bağlı ölçümlerin sunucu eşik değerlendirmesi profil satırını kullanır; profilesiz legacy ölçümde hesap eşikleri korunur.
+- İzole MySQL 9.4/3308: **22/22** entegrasyon, **18/18** sözleşme. Grup 22: bağımsız profiller/yeni profil başlangıcı, yetkiler, firmware aralık/yuvarlama, sürüm/paralel PUT, READY/ERR/OK/idempotency, TTL, eski token/sürüm/atama, aktivite sapması, MAX sürüm, ayırıp geri atama, doğru profil eşiğiyle sunucu olayı, diğer aktivite ve NULL eşik koruması.
+- `tests/profile-config-migration.check.mjs`: kendi geçici DB'sinde 003–008→009 kurulumu; mevcut/NULL eşikler, özel düşme ayarları, 9 aktivite, sürüm/tarih koruması, silinmiş profil, eski heartbeat temizliği, atama bağlamı FK testleri başarılı. Önceki 008 migration testi de repo'da kalır.
+- Bağımsız alt ajan incelemesi tamamlandı; engelleyici veri sızıntısı/veri bütünlüğü bulgusu yok. Aktivite sapması sonrası eski CFG_OK'nın tekrar geçerli olmaması önerisi uygulandı ve tekrar incelendi; ek bulgu yok.
+- Paket/API/sunucu/Swagger v1.9; `endpoint.md` §16, README ve DB README güncel. Kullanıcı `setup_local.sh` ile **009** geçişini gerçek `ulgen` ve `ulgen_test` üzerine uyguladı. Her iki DB **19 tablo**, son geçiş `009_profile_thresholds_sync`. Yedekler: `/Users/meryemiraygul/ulgen_yedek/ulgen_20261203_160751.sql` ve `ulgen_test_20261203_160752.sql`. Uygulama hesabı eşitlendi. Ardından ajan yalnızca gerçek **ulgen_test** üzerinde **22/22** entegrasyon ve **18/18** sözleşme sonuçlarını doğruladı. **Adım 7 tamamlandı. Adım 8 başlamadı; kullanıcı onayı bekleniyor.**
+
+---
+
+## Önceki kapanış — Adım 6 (v1.8, 008)
+
+**Kullanıcı kararları:** Mevcut takip izinleri yeniden onay istemeden mevcut profillere taşınacak. Eski `/users/:id/...` uçları yalnızca izinli profillerin birleşimiyle devam edecek. Adım 6 için devam onayı verildi.
+
+- `008_profile_access.sql`: `access_permissions.profile_id`, profil+sahip birleşik FK, profil+viewer benzersizliği. Eski kaydın ID'si ilk aktif profilde korunur; diğer mevcut aktif profillere durum/tarih korunarak kopyalanır. Yeni profiller otomatik paylaşılmaz. Hiç aktif profili olmayan eski izin null/tarihçe kalır ve veri erişimi sağlamaz.
+- Olaylarda kalıcı `profile_id`, eski olay listesi ve özetin yetkisiz veri sızdırmaması için Adım 8'den öne alındı. Geçmiş yalnızca bağlı ölçümün profilinden doldurulur; bilinmeyenler tahmin edilmez. Yeni olaylar kayıt anındaki cihaz/bağlı ölçüm profiline bağlanır; farklı profillerin açık olayları birleştirilmez. Diğer Adım 8 işleri yapılmadı.
+- `read-scope.js`: Her veri sorgusunda profil ve kabul edilmiş izin EXISTS kontrolü. Son ölçüm, geçmiş, son geçerli değerler, özet cihazı ve olay sayısı aynı kapsamla okunur. Profil geçmişi cihazın güncel atamasından bağımsızdır.
+- Yeni GET uçları: `/profiles/:profileId/measurements/latest`, `/measurements`, `/summary`. Eski `/me` hesap okumaları korunur; sahibi profilesiz/silinmiş profil geçmişini bu eski uçlardan okuyabilir. Yakın sadece izinli, silinmemiş profilleri okur.
+- Profil listesi/detay/fotoğraf kabul edilmiş izinle okunabilir; yazma/silme/eşleştirme sadece sahibi. Profil silme ilgili bekleyen/kabul edilmiş izinleri iptal eder.
+- Davet: `POST /profiles/:profileId/access` (`viewer_id`) veya `POST /me/access` (`viewer_id`, `profile_id`). Eski istemcide profil belirtilmemişse yalnızca tek aktif profil varsa otomatik seçilir; çok/sıfır profilde 422. İzin yanıtları `profile_id` içerir.
+- Eşikler henüz ortak hesap ayarlarıdır; en az bir geçerli profil izniyle eski `/users/:id/thresholds` okunur. Profil eşikleri Adım 7'de yapılacak.
+- Paket/sunucu/Swagger/API sürümü 1.8; `endpoint.md`, README ve `database/README.md` güncel. Grup 21, profil izolasyonunu, taşıma geçmişini, eski uçların birleşimini, yeni profilin kapalı kalmasını, izin iptalini/silmeyi ve tarih/sayfa filtrelerini doğrular.
+- İzole MySQL 9.4 port 3308: **21/21** entegrasyon; **16/16** sözleşme. `tests/profile-access-migration.check.mjs`: ayrı geçici DB'de 007→008 izin ID/durum/zaman koruma, aktif profillere çoğaltma, silinmiş/yeni profil izolasyonu, profilsiz eski izin, olay backfill ve sahiplik FK testleri başarılı.
+- Bağımsız alt ajan incelemesi tamamlandı. Yetki sızıntısı/veri bütünlüğü bulgusu yok. Düşük önem kilit sırası bulgusu düzeltildi: davet yanıtlama artık `users → profiles → access_permissions` sıralı transaction kullanır; profil silmeyle eşzamanlı kabul sonunda izin kapalı kalır (Grup 21 testi). Düzeltme sonrası tekrar incelemede ek bulgu yok. Son entegrasyon **21/21**, sözleşme **16/16**.
+- Geçiş öncesi gerçek uygulama DB'si salt okunur kontrolde `007`, aktif profil sayısı 0, eski izin sayısı 1 idi. Profilsiz eski izin kaydı geçişte korunur fakat okuma yetkisi sağlamaz; reddedilebilir/iptal edilebilir, profilsiz kabul edilemez.
+- Kullanıcı `setup_local.sh` ile **008** geçişini gerçek `ulgen` ve `ulgen_test` üzerine uyguladı. Her ikisi 16 tablo, son geçiş `008_profile_access`. Yedekler: `/Users/meryemiraygul/ulgen_yedek/ulgen_20261203_155546.sql` ve `ulgen_test_20261203_155547.sql`. Uygulama hesabı eşitlendi. Ardından ajan yalnızca gerçek **ulgen_test** üzerinde entegrasyon **21/21** ve sözleşme **16/16** sonuçlarını doğruladı. **Adım 6 tamamlandı. Adım 7 henüz başlamadı; onay bekleniyor.**
+
+---
+
+## Önceki kapanış — Adım 5 (tarihçe, 2026-12-03)
+
+- Kullanıcı `database/setup_local.sh` betiğini yerel MySQL 9.4 üzerinde yönetici hesabıyla çalıştırdı. `ulgen` v2'den `003–007` ile güncellendi; `ulgen_test` sıfırdan kuruldu. Her iki DB: 16 tablo, son geçiş `007_measurement_extended_fields` (kullanıcının terminal çıktısı).
+- Uygulama hesabı `.env` ile eşitlendi. Yedek: `/Users/meryemiraygul/ulgen_yedek/ulgen_20261203_154138.sql`.
+- Kurulumdan sonra ajan yalnızca `ulgen_test` üzerinde `npm test` çalıştırdı: **20/20**. Ardından `contract.check.mjs`: **13/13**, uyumsuzluk yok. Gerçek uygulama verileri testlerle temizlenmedi.
+- Adım 1–5 tamam. Adım 6 başlamadı; mevcut hesap izinlerinin profil izinlerine dönüşümü ve eski `/users/:id/...` sorgularının davranışı için kullanıcı kararı bekleniyor.
+- Aşağıdaki yeni cihaz notları kurulum öncesi geçmişi anlatır; bağlantı ve geçiş engeli giderilmiştir.
+
+---
+
+## Yeni cihazdaki kurulum öncesi notlar (tarihçe, 2026-12-03)
+
+- Çalışma dizini: `/Users/meryemiraygul/vitaband/vita_band_backend` (macOS). Aşağıdaki Linux yolları ve gerçek DB durumu **önceki cihazın** bilgileridir; burada doğrulanmış değildir.
+- Kullanıcının indirdiği `Downloads/.env` proje dizinine 600 izinleriyle alındı; Git tarafından yok sayılıyor. Hedef yerel 3306, `ulgen` / `ulgen_app`. MySQL yanıt veriyor ancak uygulama hesabıyla `ER_ACCESS_DENIED_ERROR` alınıyor; şifresiz root da reddediliyor. Kullanıcının `bash database/setup_local.sh` komutunu kendi terminalinde MySQL yönetici şifresiyle çalıştırması gerekiyor. Gerçek DB şeması henüz okunamadı ve hiçbir geçiş uygulanmadı.
+- `npm ci` tamamlandı. Kurulu MySQL **9.4.0**; önceki cihazdaki MySQL 8 doğrulamasının yerini tutmaz.
+- Raporda istenen bağımsız alt ajan incelemesi tamamlandı. Sayısal doğrulamada CHECK/DECIMAL ihlali bulunmadı; Unicode metninin UTF-8 yazımında değişip idempotency'yi bozması, emoji uzunluk hesabı ve eksik Swagger örnekleri düzeltildi.
+- `readString`: eşleşmemiş UTF-16 surrogate reddedilir; uzunluk Unicode kod noktasıyla sayılır. `sample_id` hata yanıtındaki uzunluk kontrolü de hizalandı. Swagger iki ölçüm ucunda yeni opsiyonel alanları gösterir; `endpoint.md` uzunluk kuralları güncellendi.
+- Grup 20'ye sıfır/üst sınır yuvarlama, 32/33 emoji, geçersiz Unicode (`movement` ve `sample_id`), null geçerlilik bayrağı, genişletilmiş alanlarla uçlar arası tekrar ve DB'de saklanan değer kontrolleri eklendi.
+- Geçici, izole MySQL: port `3308`, socket `/tmp/ulgen_review_mysql.sock`, veri dizini `/tmp/ulgen_review_mysql_retry`, yalnızca test DB'si `ulgen_review_test`. `schema.sql` + `003–007` başarıyla uygulandı. Bu örnek gerçek uygulama ortamı değildir; `.env` oluşturulmadı.
+- Sonuç: **npm test 20/20**, **contract.check.mjs 13/13**, `git diff --check` temiz. Test fotoğrafları `/tmp/ulgen-review-uploads` altında.
+- Sonraki iş: hedef DB seçimi netleşince uygun bağlantı/kurulumla yedekli `007` geçişini tamamla ve hedef test DB'sinde doğrula. Adım 5 bu yüzden henüz ✅ değildir; Adım 6 başlatılmadı. Önceki hesap bazlı izinlerin dönüşümü ve eski `/users/:id/...` okuma uçlarının davranışı için kullanıcı kararı hâlâ gerekli.
 
 ---
 
@@ -11,12 +138,12 @@
 
 | Konu | Bilgi |
 |---|---|
-| Proje klasörü | `/home/yakup/Desktop/yakup/dersler/IOT/Proje/vita_band_backend` |
+| Proje klasörü | `/Users/meryemiraygul/vitaband/vita_band_backend` (güncel macOS cihazı) |
 | Mimari | ESP32 → BLE → Flutter → Node.js (Express, saf JS, ES Modules, mysql2) → MySQL 8 |
 | ESP32 firmware | `/home/yakup/Documents/PlatformIO/Projects/esp32_project/src/main.cpp` (Wi-Fi yok, yalnızca BLE) |
-| Flutter | `../vita_band` (henüz boş şablon) |
-| API sözleşmesi | `endpoint.md` (v1.7) — tek doğruluk kaynağı |
-| Veritabanı | Yerel MySQL 8.0.46, `127.0.0.1:3306`. Uygulama DB'si `ulgen`, test DB'si `ulgen_test` |
+| Flutter | Önceki cihaz devir notunda `../vita_band`; bu oturumda gerçek mobil/donanım entegrasyonu doğrulanmadı |
+| API sözleşmesi | `endpoint.md` (v1.11) — tek doğruluk kaynağı |
+| Veritabanı | Yerel MySQL 9.4.0, `127.0.0.1:3306`. Uygulama DB'si `ulgen`, test DB'si `ulgen_test` |
 | Uygulama kullanıcısı | `ulgen_app` (yalnızca SELECT/INSERT/UPDATE/DELETE). Bilgiler `.env` içinde |
 | MySQL root şifresi | Kullanıcıda (bu dosyaya **yazılmadı**). Geçiş uygulamak için gerekir |
 | Yedekler | `~/ulgen_yedek/` (her geçişten önce `setup_local.sh` otomatik alır) |
@@ -55,7 +182,7 @@ npm start     # Swagger: http://localhost:3000/api-docs
 | Veri yolu | ESP32 → BLE → Telefon → API (cihaz anahtarı yok; tüm istekler kullanıcı JWT'si ile) |
 | İvme birimi | m/s² (API, DB, firmware) |
 | Hesap rolü | Sabit: `monitored` (takip edilen, veri sahibi) / `follower` (takip eden). Kayıtta seçilir |
-| Takip izni kapsamı | **Profil bazlı** (henüz uygulanmadı → 6. adım) |
+| Takip izni kapsamı | **Profil bazlı** (Adım 6, 008 ile tamamlandı) |
 | E-posta doğrulama | Şimdilik **zorunlu değil** (girişi ve işlemleri engellemez) |
 | İlerleme | Her adımdan sonra dur ve onay bekle |
 
@@ -152,7 +279,7 @@ npm start     # Swagger: http://localhost:3000/api-docs
   - Dizi/nesne ID enjeksiyonuna karşı `isIdString` sertleştirmesi, sözleşme ve test kapsamı tamamlamaları.
 - Testler **19/19**, sözleşme uyumu **13/13** geçiyor.
 
-### 3.6. Adım 5 — Ölçüm veri modelinin genişletilmesi (v1.7, geçiş `007`) ⏳ YARIDA
+### 3.6. Adım 5 — Ölçüm veri modelinin genişletilmesi (v1.7, geçiş `007`) ✅
 
 **Kullanıcının isteği:** `profile_id`, `gsr_change`, `fall_candidate`, `level` eklenecek; `fall_detected`, `impact_g`, `gsr_raw`, `stress_index`, hareket ve geçerlilik alanları korunacak; geçersiz veri `null` saklanacak, bilinmeyen kalite uydurulmayacak; ölçümün profili kalıcı saklanacak.
 
@@ -180,68 +307,21 @@ npm start     # Swagger: http://localhost:3000/api-docs
 - `tests/api.test.js`: Grup [10] ve [11] yeni davranışa göre güncellendi (`movement` artık `null`, `gsr_raw: -1` ve `gsr_raw` + `gsr_valid:false` çelişkisi 422). Yeni **Grup [20]**: tüm genişletilmiş alanlar, gönderilmeyen alanların `null` kalması, çelişkili bayraklar, sınır dışı değerler, ondalıklı tekrar → `duplicate`, tek alan değişince `failed`, v1.2 ucundan genişletilmiş kayıt, profil taşıma sonrası `profile_id` kalıcılığı, özet çıktısı.
 - **İzole MySQL 8 (port 3308) sonucu:** `schema.sql` + `003…007` temiz kurulum ✅, `npm test` **20/20** ✅, `contract.check.mjs` **13/13** ✅.
 
-**Eksik kalanlar (bkz. 6. bölüm):** bağımsız güvenlik incelemesi (alt ajan kota hatasıyla düştü), bulguların düzeltilmesi, `007`'nin gerçek DB'lere uygulanması, gerçek `ulgen_test` üzerinde son test, kullanıcıya rapor.
+**Kapanış:** bağımsız inceleme ve düzeltmeler tamamlandı; kullanıcı yerel kurulum betiğini çalıştırdı. `ulgen` ve `ulgen_test` üzerinde `007` uygulandı. Gerçek `ulgen_test` üzerinde 20/20 test ve 13/13 sözleşme kontrolü geçti.
 
 ---
 
-## 4. Kalan adımlar (kullanıcının özgün istekleri + tasarım notları)
+## 4. Dokuz adımdan sonra kalan işler
 
-### Adım 6 — Profil bazlı ölçüm sorguları + takip izni
-
-**İstek:** `GET /profiles/{id}/measurements/latest`, `GET /profiles/{id}/measurements`, `GET /profiles/{id}/summary`.
-- Tarih aralığı ve sayfalama korunacak.
-- Her sorguda yetki kontrolü yapılacak; profil değişince başka profilin verisi dönmeyecek.
-- Kullanıcı bazlı eski uçlar **silinmeyecek** (geriye dönük uyumluluk).
-
-**Tasarım notları:**
-- Sorgular `measurements.profile_id` üzerinden yapılmalı.
-- **Profil bazlı takip izni burada uygulanmalı** (kullanıcı kararı):
-  - `access_permissions` tablosuna `profile_id` eklenecek,
-  - davet profil için gönderilecek,
-  - `follower` yalnızca izinli profilleri görebilecek: `GET /profiles` ve detay için de.
-- Mevcut hesap bazlı izinler hesaptaki **tüm** profilleri kapsıyor; geçişte ne olacağına karar verilmeli.
-- `/users/:id/...` uçlarının profil izniyle nasıl birlikte çalışacağı netleştirilmeli.
-
-### Adım 7 — Sağlık eşikleri ve bileklik konfigürasyonu (profil bazlı)
-
-**İstek:** `GET/PUT /profiles/{id}/thresholds`.
-- Eşikler kullanıcı yerine **profile** bağlanacak.
-- HR kritik/uyarı alt ve üst sınırları, SpO₂ kritik/uyarı alt sınırları, GSR uyarı ve yüksek yüzdeleri olacak.
-- Düşme eşikleri: serbest düşüş, darbe, hareketsizlik std ve süre; ayrıca aktivite ID.
-- Mantıksal kontroller ve varsayılanlar backend'de olacak.
-- Senkronizasyon bilgisi `CFG_READY` / `CFG_OK` / `CFG_ERR` durumlarıyla tutulacak; başarı yalnızca **CFG_OK** ile kabul edilecek.
-
-**Tasarım notları:**
-- Bugün `thresholds` (kullanıcı başına) ve `fall_thresholds` (kullanıcı + aktivite) var; firmware aralıkları `threshold.service.js` içinde.
-- Bunlar `profile_id`'ye taşınmalı; geçişte mevcut kullanıcı eşikleriyle ne yapılacağına karar verilmeli.
-- Önerilen birleşik görünüm: GET/PUT, fizyolojik eşikleri + seçili aktivitenin (`activity_id`) düşme eşiklerini birlikte döndürsün.
-- Senkronizasyon için bir uç önerilir: `POST /profiles/{id}/thresholds/sync` ile `{config_version, device_id, status}`. Bugün `heartbeat.applied_config_version` var.
-
-### Adım 8 — Olay yönetimi ve backend değerlendirmesi
-
-**İstek:**
-- `events.profile_id` eklenecek; SOS türü olacak; önem seviyesi ve açıklama saklanacak.
-- İlgili ölçüm bağlantısı korunacak.
-- `GET /events/{event_id}` eklenecek.
-- Olay geçmişine tarih, tür ve durum filtreleri eklenecek; profil bazlı listeleme olacak.
-- Takip eden yalnızca yetkili olduğu olayları görecek.
-- Geri sayım backend'de yönetilecek; "iyiyim" işlemi backend'de doğrulanacak.
-- Kritik ölçümde olay backend'de oluşturulacak.
-- Mükerrer olay olmayacak; seviye değişince mevcut olay güncellenecek; olay bitip tekrar oluşursa yeni olay açılacak.
-
-**Tasarım notları:**
-- SOS türü **zaten var**: `manual_sos`. "SOS bulunmuyor" ifadesi eski modele ait; kullanıcıya bildirilmeli.
-- Bugün `status` filtreli `GET /me/events` var; tarih ve tür filtreleri eklenecek.
-- "İyiyim" = `PUT /me/events/{id}` `cancel`. Sunucu tarafında `deadline_at` geçmişse reddedilmeli (bugün yalnızca `pending` kontrolü var).
-- **"Olay bitip tekrar oluşma"** için olayın durumundan ayrı bir "koşul sürüyor" takibi gerekir: ör. `last_detected_at` ve `condition_cleared_at`. Bugün tekrar önleme yalnızca açık olay üzerinden çalışıyor.
-- Önerilen `severity`: `warning` (seviye 1, bildirim yok) / `critical` (seviye 2, geri sayım). Seviye yükselince aynı olay güncellenir.
+Adım 1–9 tamamlandı. Profil sorguları/izinler (008), profil eşikleri/CFG senkronizasyonu (009) ve olay yaşam döngüsü (010) gerçek DB'lerde. Adım 9 çoklu takip/yol uyumu ve anında iptal doğrulamasını ekler; şema değişmez. Adım 9 kapanışında API sözleşmesi v1.11, gerçek DB doğrulaması 24/24 entegrasyon ve 20/20 sözleşmeydi. Güncel v1.12 için üstteki Adım 10 bölümüne bakın. Bu sonuçlar API/MySQL davranışını doğrular; gerçek ESP32–BLE–Flutter donanım akışı veya dış sağlayıcıya teslim doğrulaması değildir.
 
 ### Diğer açık işler
 
-- Bildirim gönderimi (FCM/SMS işçisi). Bildirimler şu an yalnızca `queued` olarak kaydediliyor.
+- Gerçek push sağlayıcısı ve fiziksel cihaz doğrulaması bekliyor. Adım 10 sağlayıcıdan bağımsız push işçisi hazır; yeni SMS gönderimi yok.
 - E-posta sağlayıcısı (SMTP).
 - Hız sınırlama: `/auth/login`, `/auth/forgot-password`, `/auth/verify-email/resend`, devir başlatma.
-- Firmware işleri:
+- Flutter–BLE–ESP32 ile gerçek cihaz üzerinde uçtan uca test henüz yapılmadı.
+- Firmware işleri (önceki cihazın devir notundan kalan, bu cihazda tamamlanmış sayılmayanlar):
   - tekil cihaz kimliği yayınlanmalı (tüm bileklikler `GuardianBand` adıyla yayın yapıyor),
   - BLE bonding,
   - "ölçüm yetersiz" için ayrı `level` kodu.
@@ -267,7 +347,7 @@ npm start     # Swagger: http://localhost:3000/api-docs
 | `src/services/event.service.js` | Olay oluşturma, tekrar önleme, bildirim kuyruğu |
 | `src/middlewares/auth.middleware.js` | JWT, `tv`/`fid`, `requireRole`, `authorizeOwnerOrViewer` |
 | `src/utils/validation.js` | Alan doğrulama (`FieldErrors` → 422 `details`) |
-| `tests/api.test.js` | Entegrasyon testleri (20 grup) |
+| `tests/api.test.js` | Entegrasyon testleri (24 grup) |
 | `tests/contract.check.mjs` | `endpoint.md` ↔ canlı yanıt anahtar karşılaştırması |
 
 ---
@@ -282,29 +362,30 @@ npm start     # Swagger: http://localhost:3000/api-docs
 | 2 — Profiller | 1.4 | `005` | ✅ Gerçek DB'de |
 | 3 — Bileklik–profil eşleştirme | 1.5 | `006` | ✅ Gerçek DB'de |
 | 4 — `POST /measurements/batch` | 1.6 | — | ✅ Tamam (19/19) |
-| **5 — Ölçüm veri modeli** | **1.7** | **`007`** | ⏳ **Kod + izole test tamam; inceleme ve gerçek DB geçişi bekliyor** |
-| 6 — Profil bazlı sorgular + takip izni | 1.8 | (yeni) | Başlanmadı |
-| 7 — Profil bazlı eşikler + cihaz ayarı senkronu | 1.9 | (yeni) | Başlanmadı |
-| 8 — Olay yönetimi | 1.10 | (yeni) | Başlanmadı |
+| **5 — Ölçüm veri modeli** | **1.7** | **`007`** | ✅ **İnceleme, gerçek DB geçişi, 20/20 test ve 13/13 sözleşme kontrolü tamam** |
+| 6 — Profil bazlı sorgular + takip izni | 1.8 | `008` | ✅ Gerçek DB 008, test 21/21, sözleşme 16/16 |
+| 7 — Profil bazlı eşikler + cihaz ayarı senkronu | 1.9 | `009` | ✅ Gerçek DB 009, test 22/22, sözleşme 18/18 |
+| 8 — Olay yönetimi | 1.10 | `010` | ✅ Gerçek DB 010, test 23/23, sözleşme 20/20 |
+| 9 — Kullanıcı erişimi ve takip ilişkileri | 1.11 | — (010 yeterli) | ✅ İnceleme tamam, gerçek test DB 24/24, sözleşme 20/20 |
 
-**Önemli:** Kod şu an `007` sütunlarını (`fall_detected`, `impact_g`) kullanıyor. Gerçek `ulgen` / `ulgen_test` DB'leri hâlâ `006`'da. Bu yüzden `007` uygulanmadan **`npm start` ve gerçek `ulgen_test` üzerinde `npm test` ölçüm uçlarında hata verir.** İlk iş `007`'yi uygulamak olmalı.
+| 10 — Push bildirimleri | 1.12 | `011` | Backend incelemesi, gerçek DB 011 ve 25/25 + 21/21 tamam; sağlayıcı ve cihaz testleri bekliyor |
 
-### Hemen yapılacaklar (Adım 5'i kapatmak için, sırayla)
+**Güncel:** Kod v1.12.0, iki gerçek DB 011 (24 tablo); gerçek ulgen_test 25/25 ve sözleşme 21/21 başarılı.
 
-1. **Bağımsız güvenlik / veri bütünlüğü incelemesi** (alt ajan `research`). Önceki deneme kota hatasıyla (`429 RESOURCE_EXHAUSTED`) düştü; hiçbir bulgu gelmedi. Odak noktaları:
-   - Uygulama doğrulamasından geçip MySQL CHECK'ine (`ER_CHECK_CONSTRAINT_VIOLATED`) veya `DECIMAL` sınırına takılarak `/measurements/batch` kısmi başarısını bozan kombinasyon var mı? Denenecekler: `stress_index: 0`, `impact_g: 0` / `999.99999`, `stress_index: 999.9999`, `heart_rate: 250/30`, `spo2: 100`, `gsr_change` dolu + `gsr_valid: 0`, `gsr_raw` dolu + `gsr_change: null` (v1.2 ve v1.6 uçlarında), `movement` içinde boşluk/kontrol karakteri/emoji, `heart_rate_valid: null`.
-   - Gönderilmeyen alanlardan herhangi biri `false` / `0` / `'unknown'` olarak uyduruluyor mu?
-   - `isSamePayload`: 24 alanın tamamı ve yuvarlama toleransları; çapraz uç idempotency genişletilmiş alanlarla.
-   - Sözleşme, Swagger, sürüm numaraları ve test boşlukları.
-2. Bulguları düzelt; izole MySQL'de (port 3308) yeniden doğrula: `schema.sql` + `003…007`, `npm test` (20/20 beklenir), `contract.check.mjs` (13/13).
-3. `007`'yi gerçek DB'lere uygula: `bash database/setup_local.sh` (root şifresi gerekir; kullanıcıdan iste veya kendisi çalıştırsın). Beklenen çıktı: `ulgen` ve `ulgen_test` için "son geçiş: 007_measurement_extended_fields".
-4. Gerçek `ulgen_test`'te: `DB_NAME=ulgen_test NODE_ENV=test ENABLE_EVENT_WORKER=false npm test` ve `contract.check.mjs`.
-5. Bu dosyada Adım 5'i ✅ yap, kullanıcıya rapor ver ve **Adım 6 için onay iste.** Adım 6'ya başlamadan önce sorulacak kararlar:
-   - Mevcut hesap bazlı `access_permissions` kayıtları geçişte ne olacak (tüm profillere mi yayılsın, iptal mi edilsin)?
-   - `/users/:id/...` uçları profil izniyle nasıl çalışacak (izinli profillerin birleşimi mi, kaldırılacak mı)?
+### Hemen yapılacaklar
+
+1. Backend ve gerçek DB doğrulaması tamamlandı. Sağlayıcı seçimi sonrası adaptör ve fiziksel Android/iOS kontrol listesi tamamlanacak.
+2. Bu sonuçlar gelmeden Adım 10 bütünüyle kapanmaz.
 
 ### Bu sohbette yapılanların kısa kronolojisi
 
 1. `GELISTIRME_DURUMU.md` okundu; Adım 3'ün bağımsız incelemesi yapıldı (1 kritik, 3 yüksek, 4 orta, 4 düşük) ve tamamı düzeltildi. `006` gerçek DB'lere uygulandı (yedek: `~/ulgen_yedek/*_20261203_142036.sql`). 18/18.
 2. Adım 4 (`POST /measurements/batch`, v1.6) yazıldı; inceleme (1 yüksek, 2 orta, 2 düşük) düzeltildi. 19/19.
 3. Kullanıcı Adım 5 yaklaşımını onayladı; `007` + kod + belge + Grup [20] testleri yazıldı. İzole DB'de 20/20. İnceleme alt ajanı kota nedeniyle durdu → Adım 5 burada kaldı.
+
+4. Yeni macOS cihazında Adım 5 bağımsız incelemesi tamamlandı; Unicode/idempotency ve Swagger eksikleri düzeltildi. .env indirilen dosyadan alındı. Kullanıcı 007'yi yerel DB'lere uyguladı; gerçek test DB'de 20/20 ve sözleşme 13/13 geçti.
+5. Kullanıcının mevcut izinleri yeniden onaysız taşıma/eski uçları sürdürme kararıyla Adım 6 (v1.8, 008) yapıldı. İnceleme ve kilit sırası düzeltmesi tamamlandı; gerçek DB geçişi sonrasında 21/21 ve 16/16 doğrulandı.
+6. Adım 7 (v1.9, 009): bağımsız profil eşikleri, CFG deneme/atama/sürüm/aktivite bağı ve yalnız CFG_OK ile başarı uygulandı. Gerçek geçiş sonrasında 22/22 ve 18/18 doğrulandı.
+7. Adım 8 (v1.10, 010): olay detayı/filtreler, önem yükselmesi, koşul dönemleri, kalıcı replay, deadline kuralları ve worker tamamlandı. İncelemedeki Unicode anahtar çakışması kapatıldı. Gerçek 010 geçişi ve yedeklerden sonra yalnız ulgen_test'te 23/23, sözleşme 20/20 doğrulandı. Sekiz adım kapandı; bölüm 4'teki sağlayıcı/entegrasyon işleri açık kaldı.
+
+8. Kullanıcı Adım 9'u ekledi: N:M takip ve seçili profil kapsamı, istenen kullanıcı/access yolları, çoklu atomik profil daveti ve aynı JWT ile tüm okumalarda iptal uygulandı. No-store/Vary koruması eklendi. Bağımsız incelemede yeni bulgu yok; izole ve gerçek ulgen_test üzerinde 24/24, sözleşme 20/20. Yeni migration yok; v1.11 kodu mevcut 010 şemasını kullanır. Adım 9 tamamlandı.
