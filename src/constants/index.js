@@ -9,6 +9,8 @@ export const HTTP_STATUS = {
   CONFLICT: 409,
   PAYLOAD_TOO_LARGE: 413,
   UNPROCESSABLE_ENTITY: 422,
+  UPGRADE_REQUIRED: 426,
+  TOO_MANY_REQUESTS: 429,
   INTERNAL_SERVER_ERROR: 500,
 };
 
@@ -20,6 +22,8 @@ export const ERROR_CODES = {
   CONFLICT: 'CONFLICT',
   VALIDATION_ERROR: 'VALIDATION_ERROR',
   PAYLOAD_TOO_LARGE: 'PAYLOAD_TOO_LARGE',
+  APP_UPDATE_REQUIRED: 'APP_UPDATE_REQUIRED',
+  TOO_MANY_REQUESTS: 'TOO_MANY_REQUESTS',
   INTERNAL_SERVER_ERROR: 'INTERNAL_SERVER_ERROR',
 };
 
@@ -81,7 +85,19 @@ export const TIME_RULES = {
   MAX_BACKFILL_AGE_MS: 7 * 24 * 60 * 60 * 1000,
   EVENT_FRESHNESS_MS: 10 * 60 * 1000,
   DEVICE_CONNECTED_WINDOW_MS: 60 * 1000,
+  // BLE "connected" bildirimi, telefondan bu süre içinde durum/veri gelmezse "stale" sayılır.
+  BLE_STATUS_STALE_MS: 3 * 60 * 1000,
+  // Sunucuya son başarılı veri aktarımı bu süre içindeyse aktarım "active" sayılır.
+  TRANSFER_ACTIVE_WINDOW_MS: 2 * 60 * 1000,
 };
+
+// Bileklik BLE bağlantı olayları (endpoint.md §3.14)
+export const CONNECTION_EVENT_TYPES = ['connected', 'disconnected'];
+// user_requested dışındaki tüm nedenler beklenmedik kesinti sayılır.
+export const DISCONNECT_REASONS = ['user_requested', 'bluetooth_off', 'link_lost', 'device_terminated', 'app_terminated', 'unknown'];
+export const MAX_CONNECTION_EVENTS_PER_REQUEST = 50;
+export const INT32_MIN = -2147483648;
+export const INT32_MAX = 2147483647;
 
 export const MAX_MEASUREMENT_BATCH = 60;
 export const MAX_FLUTTER_MEASUREMENT_BATCH = 100;
@@ -97,3 +113,12 @@ export const USER_ROLES = ['monitored', 'follower'];
 
 // Profil yönetimi (endpoint.md §14)
 export const MAX_PROFILES_PER_USER = 5;
+
+// Uygulama sürümü ve destek (endpoint.md §17)
+export const APP_PLATFORMS = ['android', 'ios'];
+// Flutter sürümü: MAJOR.MINOR.PATCH, isteğe bağlı +build (build numarası karşılaştırmada kullanılmaz)
+export const APP_VERSION_REGEX = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:\+(\d{1,9}))?$/;
+export const SUPPORT_CATEGORIES = ['bug', 'account', 'device', 'measurement', 'notification', 'feature_request', 'other'];
+export const SUPPORT_TICKET_STATUSES = ['open', 'in_progress', 'resolved', 'closed'];
+export const SUPPORT_ERROR_CODE_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
+export const MAX_SUPPORT_TICKETS_PER_DAY = 20;

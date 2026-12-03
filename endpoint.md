@@ -1,5 +1,5 @@
 # ÜLGEN API SÖZLEŞMESİ
-**Versiyon:** 1.11
+**Versiyon:** 1.14
 **Backend:** Node.js – Express, saf JavaScript (ES Modules), mysql2
 **Mobil uygulama:** Flutter
 **Bileklik:** ESP32-WROOM-32 (MPU6050, MAX30102, analog GSR) – yalnızca BLE
@@ -13,96 +13,9 @@ ESP32 ──BLE──▶ Flutter uygulaması ──HTTPS + JWT──▶ Node.js 
 
 ESP32'de Wi-Fi yoktur; backend'e hiçbir istek doğrudan cihazdan gelmez. Tüm istekleri oturum açmış kullanıcının telefonu gönderir.
 
-### v1.10 → v1.11 değişiklik özeti
-
-- Adım 9 — kullanıcı erişimi ve takip ilişkileri doğrulandı: birden fazla sahip/takipçi, canlı son ölçüm, geçmiş/olay erişimi, aynı JWT ile anında iptal ve seçilen profillerin kapsamı.
-- Yeni uyum yolları: `POST /users/{id}/access` (id veri sahibi; yalnız kendisi), `PUT /access/{id}`, `DELETE /access/{id}`. Önceki `/me/access` ve profil yolları korunur.
-- Çoklu `profile_ids` seçimi tek transaction'dır. Mevcut kabul/pending korunur; iptal/ret sonrası yeniden davet pending olur. Seçilmeyen profiller açılmaz.
-- Kimlik doğrulamalı sağlık/erişim yanıtları ve profil fotoğrafı `private, no-store`, `Vary: Authorization` kullanır. İzin iptalinin başarılı yanıtından sonraki yeni API okumaları DB izniyle yeniden doğrulanır.
-- Şema değişikliği yok: `003–010` yeterlidir; yeni SQL geçişi gerekmez.
-
-### v1.9 → v1.10 değişiklik özeti
-
-- Olaylarda `profile_id`, `severity` (`warning`/`critical`), `description`, `last_detected_at`, `condition_cleared_at` döner. `GET /events/{event_id}` ve `GET /profiles/{profile_id}/events` eklendi.
-- Olay geçmişi tarih, tür, durum ve önem filtresiyle sorgulanır. Takipçi yalnızca kabul edilmiş izinli profillerin olaylarını görür; sahip eski/silinmiş profil geçmişini hesap/detail uçlarında korur.
-- Uyarı bildirim ve geri sayım üretmez. Aynı koşul kritikleşirse aynı ID yükseltilir ve sunucu geri sayımı başlatır. Paket tekrarları geri sayımı uzatmaz.
-- Koşul dönemi kullanıcı kapatmasından bağımsızdır. Geçerli normal ölçüm sonrası tekrar anormalleşme yeni olaydır; yalnızca iptal/çözme devam eden koşulu yeni olaya dönüştürmez.
-- Deadline geçmiş pending kritik olay, worker henüz çalışmamış olsa bile cancel/resolve edilemez (409). SOS zaten var olan `manual_sos` türüdür ve doğrudan escalated olur.
-- `010` olay dönemleri ve kalıcı tekrar anahtarları ekler; eski olay kimlikleri, durumları, ölçüm bağları ve tarihleri korunur. Bilinmeyen eski açıklama/koşul bitişi `null` kalır.
-
-### v1.8 → v1.9 değişiklik özeti
-
-- Profil bazlı `GET/PUT /profiles/{profile_id}/thresholds`: fizyolojik eşikler, seçili `activity_id` ve o aktivitenin düşme eşikleri birlikte yönetilir. Bir profilin güncellemesi diğerini değiştirmez.
-- `GET /profiles/{profile_id}/device-config` BLE komutlarını üretir; `POST /profiles/{profile_id}/thresholds/sync` ile `CFG_READY → CFG_OK | CFG_ERR` takip edilir.
-- Başarı yalnızca geçerli `CFG_OK` ile oluşur. Heartbeat içindeki `applied_config_version` geriye uyum için doğrulanır ama kaydı değiştirmez/onay sağlamaz.
-- `009` mevcut hesap eşiklerini aktif profillere, NULL değerleri, sürümleri ve tarihleri korunarak kopyalar. Eksik düşme aktivite satırlarına firmware varsayılanı eklenir. Yeni profiller hesap başlangıç ayarlarının bağımsız kopyasını alır.
-- Eski eşik uçları korunur: tek erişilebilir profil otomatik seçilir; birden fazla profilde `?profile_id=...` gerekir (aksi halde 409). Henüz profili olmayan sahibin eski uçları hesap başlangıç ayarlarıyla çalışır. Yakınlar hesap başlangıç ayarına erişemez.
-- Profil bağlı ölçümlerin sunucu olay değerlendirmesi profil eşiklerini kullanır; profilesiz eski ölçüm yolunda hesap eşikleri korunur.
-
-### v1.7 → v1.8 değişiklik özeti
-
-- `GET /profiles/{profile_id}/measurements/latest`, `/measurements`, `/summary` eklendi. Kapsam kayıt anında saklanan `measurements.profile_id` üzerinden belirlenir.
-- İzin profil bazındadır. `POST /profiles/{profile_id}/access` veya `POST /me/access` (`profile_id` ile) davet gönderir. İzin yanıtlarında `profile_id` bulunur.
-- Mevcut izinler `008` geçişinde, durumları ve zamanları korunarak mevcut silinmemiş profillere aktarılır; kabul edilmiş izin için yeniden onay gerekmez. Sonradan açılan profil otomatik paylaşılmaz.
-- `/users/:id/...` uçları korunur. Yakın için ölçümler, son geçerli değerler, özet ve olaylar yalnızca izinli profillerin birleşimidir. Sahip kendi eski uçlarında profilsiz/silinmiş profil geçmişini de okuyabilir.
-- Olayların `profile_id` bağı, eski olay listesinin kapsamı için bu adımda eklendi. Geçmiş olayın profili yalnızca bağlı ölçümden belirlenir; bilinmeyen profil `null` kalır ve yakınlara gösterilmez. Profil değişince olayın profili değişmez; açık olaylar profiller arasında birleştirilmez.
-- Eşikler henüz hesap bazında ortaktır; izinli en az bir profil varsa eski `/users/:id/thresholds` bu ortak ayarları döndürür. Profil bazlı eşikler sonraki adımdadır.
-
-### v1.6 → v1.7 değişiklik özeti
-
-| Konu | v1.6 | v1.7 |
-|---|---|---|
-| Ölçüm veri modeli (`007`) | Yalnızca temel BLE telemetrisi | `profile_id` yanıtlarda döner; yeni nullable `fall_detected` ve `impact_g` sütunları eklendi; mevcut `gsr_raw`, `gsr_valid`, `stress_index`, `stress_valid`, `movement`, `wear_detected` alanları hem yazmada (opsiyonel) hem okumada korunur |
-| Bilinmeyen kalite/durum | `movement` varsayılan `'unknown'` | Gönderilmeyen opsiyonel alanlar (`movement`, `wear_detected`, `fall_detected`, `impact_g`, `gsr_raw`, `stress_index`) uydurulmaz, `null` saklanır ve `null` döner |
-
-### v1.5 → v1.6 değişiklik özeti
-
-| Konu | v1.5 | v1.6 |
-|---|---|---|
-| Profil + bileklik toplu ölçüm | Yalnızca `/me/devices/:deviceId/measurements` (1–60 öğe, tümü ya da hiçbiri) | + `POST /measurements/batch` (4.4): `profile_id` + `device_id`, 1–100 öğe, öğe bazında kısmi başarı (`saved` / `duplicate` / `failed`), sadeleştirilmiş alan adları |
-| Geriye dönük uyumluluk | — | `POST /me/devices/:deviceId/measurements` korunur; iki uç aynı çekirdek kayıt/tekrar/olay mantığını paylaşır |
-
-### v1.4 → v1.5 değişiklik özeti
-
-| Konu | v1.4 | v1.5 |
-|---|---|---|
-| Bileklik–profil | Bağ yok | `POST /profiles/{profile_id}/devices`, `DELETE /profiles/{profile_id}/devices/{device_id}` (15). Bir bileklik tek profilde, bir profilde tek bileklik |
-| Aktarım | Yok | `PUT /devices/{device_id}/transfer`: aynı hesapta başka profile taşıma veya kod ile başka hesaba devir |
-| Cihaz nesnesi | — | `profile_id`, `paired_at` eklendi |
-| Ölçüm | — | Kayıt anında bilekliğin profili saklanır; aktarımda eski ölçümler eski profilde kalır |
-
-### v1.3 → v1.4 değişiklik özeti
-
-| Konu | v1.3 | v1.4 |
-|---|---|---|
-| Profil | Yok | `/profiles` uçları (14): oluşturma, listeleme, detay, güncelleme, silme. Hesap başına en fazla 5 aktif profil |
-| Profil fotoğrafı | Yok | `PUT/GET/DELETE /profiles/{profile_id}/photo`. JPEG/PNG/WebP, en fazla 2 MB; yalnızca kimlik doğrulamayla okunur |
-| Silme | — | Profil silme yumuşaktır; kayıt ve ileride bağlanacak ölçüm/olay geçmişi korunur |
-
-### v1.2 → v1.3 değişiklik özeti
-
-| Konu | v1.2 | v1.3 |
-|---|---|---|
-| Hesap rolü | Yok | `role`: `monitored` (takip edilen, veri sahibi) / `follower` (takip eden). `/me` ve giriş yanıtında döner |
-| Oturum | Yalnızca 1 saatlik erişim token'ı | + 30 günlük refresh token (her yenilemede döner), `POST /auth/refresh`, `POST /auth/logout` |
-| E-posta | Doğrulama yok | `POST /auth/verify-email`, `POST /auth/verify-email/resend` (şimdilik zorunlu değil) |
-| Şifre | Sıfırlama yok | `POST /auth/forgot-password`, `POST /auth/reset-password` |
-| Veri sahibi uçları | Tüm hesaplar | Yalnızca `role = monitored` (3.13) |
-| `GET /users/me` | Kaldırılmıştı | Geriye dönük uyumluluk için `GET /me` ile aynı |
-
-### v1.1 → v1.2 değişiklik özeti
-
-| Konu | v1.1 | v1.2 |
-|---|---|---|
-| Cihaz kimlik doğrulama | `X-Device-Code` + `X-Device-Key` | Kaldırıldı. Kullanıcı JWT'si + cihaz sahipliği kontrolü |
-| Sahip işlemleri | `/users/:id/...`, `/users/me/...` | `/me/...` |
-| Yakın (viewer) erişimi | `/users/:id/...` | `/users/:id/...` (yalnızca okuma) |
-| Ölçüm payload'ı | `gsr_raw`, `stress_index`, `movement` (serbest metin) | `gsr_change_pct`, `gsr_baseline_valid`, `fall_candidate`, `severity_level`, `activity_code`, `config_version` |
-| Geçersiz değer | Belirsiz (`-1` kabul ediliyordu) | `null` + geçerlilik bayrağı; `-1` reddedilir |
-| Eşikler | Tek seviye, `fall_impact_threshold_g` | Uyarı/kritik seviyeleri, aktiviteye özel düşme eşikleri, **m/s²** |
-| Olay oluşturma | Yalnızca sunucu (eşikten) | `POST /me/devices/:deviceId/events` (`fall`, `manual_sos`) + sunucu (yaşamsal değerler) |
-| Olay türleri | `high_stress` dahil | `manual_sos` eklendi, `high_stress` kaldırıldı |
-| Toplu ölçüm | Yok | 1–60 ölçüm tek istekte (çevrimdışı tampon) |
+Bu dosya yalnızca API sözleşmesidir; koddaki `endpoint.md §x` yorumları bu bölüm numaralarına başvurur.
+- Sürüm geçmişi ve adım notları: [GELISTIRME_DURUMU.md](GELISTIRME_DURUMU.md).
+- Veritabanı ve migration ayrıntıları: [database/README.md](database/README.md).
 
 ---
 
@@ -423,6 +336,17 @@ Response – HTTP 201:
       "applied_config_version": null,
       "last_seen_at": null,
       "is_connected": false,
+      "connection": {
+        "ble_status": "unknown",
+        "ble_state_changed_at": null,
+        "last_ble_connected_at": null,
+        "last_ble_disconnected_at": null,
+        "last_disconnect_reason": null,
+        "last_disconnect_unexpected": null,
+        "transfer_status": "none",
+        "last_data_received_at": null,
+        "last_status_at": null
+      },
       "is_active": true,
       "created_at": "2026-12-02T12:00:00.000Z",
       "updated_at": "2026-12-02T12:00:00.000Z"
@@ -433,6 +357,7 @@ Response – HTTP 201:
 
 - `is_active`: Cihaz kaydı kullanımda mı? Pasifleştirilince (3.6) `false` olur.
 - `is_connected`: Veritabanında saklanmaz. `last_seen_at` son **60 saniye** içindeyse `true` olarak hesaplanır.
+- `connection`: BLE bağlantı durumu ile sunucuya veri aktarım durumu, birbirinden ayrı olarak (3.14). Yeni istemciler bağlantı göstergesi için `is_connected` yerine bu nesneyi kullanmalıdır. `is_connected` geriye dönük uyumluluk için korunur.
 - `profile_id`, `paired_at`: Bilekliğin atandığı profil ve atama zamanı; atanmamışsa ikisi de `null` (15).
 - v1.2'de `device_key` üretilmez ve döndürülmez.
 
@@ -461,6 +386,17 @@ Response:
         "applied_config_version": 3,
         "last_seen_at": "2026-12-02T12:30:00.000Z",
         "is_connected": true,
+        "connection": {
+          "ble_status": "connected",
+          "ble_state_changed_at": "2026-12-02T12:10:00.000Z",
+          "last_ble_connected_at": "2026-12-02T12:10:00.000Z",
+          "last_ble_disconnected_at": "2026-12-02T12:08:30.000Z",
+          "last_disconnect_reason": "link_lost",
+          "last_disconnect_unexpected": true,
+          "transfer_status": "active",
+          "last_data_received_at": "2026-12-02T12:30:16.100Z",
+          "last_status_at": "2026-12-02T12:30:00.000Z"
+        },
         "is_active": true,
         "created_at": "2026-12-02T12:00:00.000Z",
         "updated_at": "2026-12-02T12:30:00.000Z"
@@ -527,6 +463,17 @@ Response:
     "config_up_to_date": true,
     "last_seen_at": "2026-12-02T12:30:00.000Z",
     "is_connected": true,
+    "connection": {
+      "ble_status": "connected",
+      "ble_state_changed_at": "2026-12-02T12:10:00.000Z",
+      "last_ble_connected_at": "2026-12-02T12:10:00.000Z",
+      "last_ble_disconnected_at": "2026-12-02T12:08:30.000Z",
+      "last_disconnect_reason": "link_lost",
+      "last_disconnect_unexpected": true,
+      "transfer_status": "active",
+      "last_data_received_at": "2026-12-02T12:30:16.100Z",
+      "last_status_at": "2026-12-02T12:30:00.000Z"
+    },
     "created_at": "2026-12-02T12:00:00.000Z",
     "updated_at": "2026-12-02T12:30:00.000Z"
   }
@@ -534,6 +481,8 @@ Response:
 ```
 
 `config_up_to_date` yalnızca mevcut profil, cihaz, açık atama, ayar sürümü ve aktiviteyle eşleşen kayıtlı **CFG_OK** varsa `true` olur. Heartbeat ile onay oluşturulmaz; `applied_config_version` gönderimi yalnızca tür/aralık açısından doğrulanır ve onaylı sürümü değiştirmez. Onaydan sonra `active_activity_code` farklı veya `null` bildirilirse eski onay silinir; eski aktiviteye dönmek başarıyı diriltmez. Yeniden CFG_READY → CFG_OK gerekir. Profilsiz cihazda bu alan daima `false` olur.
+
+v1.13: Heartbeat korunur. Her çağrı `last_status_at` alanını (telefonun son bildirimi) tazeler ve yanıtta `connection` nesnesi döner. BLE bağlantı/kesinti olaylarını bildirmek için 3.14'teki `POST /me/devices/:deviceId/status` kullanılır. Bu uç heartbeat alanlarını da kabul eder, yani yeni istemci yalnızca onu çağırabilir.
 
 ### 3.8. Oturumu yenileme
 
@@ -740,6 +689,374 @@ Response:
 E-posta doğrulaması şimdilik hiçbir işlemi engellemez. Uygulama `email_verified: false` iken kullanıcıya hatırlatma gösterebilir. İleride zorunlu yapılırsa bu tablo güncellenecektir.
 
 **E-posta gönderimi:** Projede henüz e-posta sağlayıcısı yoktur. Geliştirme ortamında e-postalar (kodlar dahil) sunucu günlüğüne yazılır; canlı ortamda sağlayıcı bağlanana kadar e-posta gönderilmez. Kodlar veritabanında yalnızca SHA-256 olarak saklanır.
+
+### 3.14. Bileklik bağlantı durumu ve telefon üzerinden aktarım
+
+ESP32'de Wi-Fi yoktur; bilekliğin durumunu sunucuya **Flutter, kullanıcının JWT'siyle** bildirir. Cihaz anahtarı kullanılmaz. Durum iki ayrı bağlantıdan oluşur:
+
+| Bağlantı | Alan | Kim belirler |
+|---|---|---|
+| Bileklik ↔ telefon (BLE) | `ble_status`, `ble_state_changed_at`, `last_ble_connected_at`, `last_ble_disconnected_at`, `last_disconnect_reason` | Telefonun bildirdiği bağlantı olayları (telefon saati) |
+| Telefon → sunucu (veri aktarımı) | `transfer_status`, `last_data_received_at` | Sunucu. Ölçüm veya olay başarıyla kabul edildiğinde (yeni ya da tekrar gönderim) sunucu saatiyle güncellenir |
+
+Bu ayrım şu durumları birbirinden ayırır:
+- **BLE bağlı ama aktarım durmuş:** telefonun interneti yok ve veri tamponda bekliyor.
+- **BLE kopmuş ama aktarım yakın zamanda yapılmış:** tampon boşaltılmış, bileklik ise menzil dışında.
+
+#### 3.14.1. Durum ve bağlantı olaylarını bildirme
+
+**POST** `/me/devices/:deviceId/status`
+
+Telefon bu ucu şu durumlarda çağırır:
+- BLE bağlantısı kurulduğunda ve kesildiğinde (olay ile birlikte),
+- bağlantı sürdükçe en fazla dakikada bir (canlılık ve pil),
+- uygulama yeniden açıldığında (tamponlanmış olaylarla).
+
+Request:
+
+```json
+{
+  "battery_level": 87,
+  "firmware_version": "1.0.1",
+  "active_activity_code": "slow_walk",
+  "connection_events": [
+    {
+      "event_id": "c0b8e6a2-1f4e-4a59-9d1e-2a7c3b5d6e7f",
+      "event_type": "disconnected",
+      "occurred_at": "2026-12-03T10:15:02.120Z",
+      "reason": "link_lost",
+      "platform_code": 8
+    },
+    {
+      "event_id": "5d1f0c3e-7a2b-4e8d-b6f1-9c0a2e4d6b8a",
+      "event_type": "connected",
+      "occurred_at": "2026-12-03T10:17:40.500Z"
+    }
+  ]
+}
+```
+
+Tüm alanlar opsiyoneldir; gönderilmeyen alan değişmez. Boş gövde (`{}`) yalnızca canlılık bildirimidir.
+
+- `battery_level`, `firmware_version`, `active_activity_code`, `applied_config_version`: heartbeat (3.7) ile aynı kurallar.
+  - Mevcut firmware pil ölçmez; `battery_level: null` gönderilir.
+  - Aktivite değişikliği eski CFG_OK onayını geçersiz kılar.
+- `connection_events`: 0–50 öğeli dizi. Her öğe:
+
+| Alan | Kural |
+|---|---|
+| `event_id` | Zorunlu. 1–64 karakter, boşluksuz ASCII. Telefon üretir (UUID önerilir). Cihaz başına tekildir ve tekrar gönderimde aynı kalmalıdır |
+| `event_type` | Zorunlu: `connected` veya `disconnected` |
+| `occurred_at` | Zorunlu. BLE geçişinin telefondaki anı (ISO 8601). En fazla 5 dk ileri, en fazla 7 gün geri (§13) |
+| `reason` | `disconnected` için zorunlu, `connected` için `null`/gönderilmez. Değerler aşağıdaki tabloda |
+| `platform_code` | Opsiyonel. Ham platform kodu, 32 bit tamsayı veya `null`. Örnek: Android GATT durumu 8 (bağlantı zaman aşımı), 19 (karşı taraf kapattı); iOS CBError kodu. Yalnızca tanı amaçlıdır |
+
+| `reason` | Anlamı | Beklenmedik mi? |
+|---|---|---|
+| `user_requested` | Kullanıcı veya uygulama bağlantıyı bilerek kapattı (cihazı ayırma, çıkış yapma) | Hayır |
+| `bluetooth_off` | Telefonda Bluetooth kapatıldı | Evet |
+| `link_lost` | Bağlantı zaman aşımı veya menzil dışı (Android GATT 8, iOS bağlantı zaman aşımı) | Evet |
+| `device_terminated` | Bileklik bağlantıyı kapattı (yeniden başlama, pil bitmesi) | Evet |
+| `app_terminated` | Uygulama bağlıyken kapandı ya da öldürüldü. Bir sonraki açılışta, bilinen son bağlantı anıyla bildirilir | Evet |
+| `unknown` | Neden belirlenemedi | Evet |
+
+`user_requested` dışındaki her kesinti **beklenmedik kesinti** (`is_unexpected = true`) olarak kaydedilir.
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Bileklik durumu güncellendi.",
+  "data": {
+    "device": {
+      "id": "1",
+      "user_id": "1",
+      "device_code": "GB-24A160B3C4D5",
+      "name": "Ülgen Akıllı Bileklik",
+      "profile_id": "12",
+      "paired_at": "2026-12-03T10:10:00.000Z",
+      "battery_level": 87,
+      "firmware_version": "1.0.1",
+      "active_activity_code": "slow_walk",
+      "applied_config_version": 3,
+      "last_seen_at": "2026-12-03T10:17:41.000Z",
+      "is_connected": true,
+      "connection": {
+        "ble_status": "connected",
+        "ble_state_changed_at": "2026-12-03T10:17:40.500Z",
+        "last_ble_connected_at": "2026-12-03T10:17:40.500Z",
+        "last_ble_disconnected_at": "2026-12-03T10:15:02.120Z",
+        "last_disconnect_reason": "link_lost",
+        "last_disconnect_unexpected": true,
+        "transfer_status": "idle",
+        "last_data_received_at": "2026-12-03T10:14:58.900Z",
+        "last_status_at": "2026-12-03T10:17:41.210Z"
+      },
+      "is_active": true,
+      "created_at": "2026-12-02T12:00:00.000Z",
+      "updated_at": "2026-12-03T10:17:41.000Z"
+    },
+    "config_up_to_date": false,
+    "connection_events": {
+      "saved_count": 2,
+      "duplicate_count": 0,
+      "conflict_count": 0,
+      "results": [
+        {
+          "event_id": "c0b8e6a2-1f4e-4a59-9d1e-2a7c3b5d6e7f",
+          "status": "saved",
+          "connection_event_id": "41"
+        },
+        {
+          "event_id": "5d1f0c3e-7a2b-4e8d-b6f1-9c0a2e4d6b8a",
+          "status": "saved",
+          "connection_event_id": "42"
+        }
+      ]
+    }
+  }
+}
+```
+
+**Kurallar**
+- **Idempotency:**
+  - Aynı `event_id` aynı içerikle tekrar gönderilirse `duplicate` olur; yeni kayıt açılmaz.
+  - Aynı `event_id` farklı içerikle (tür, zaman, neden veya kod) gönderilirse o öğe `conflict` olur ve `error` alanı döner.
+  - Diğer öğeler yine kaydedilir; HTTP 200 döner.
+  - Telefon, sunucu 200 döndürene kadar olayları tamponda tutmalı ve aynı `event_id` ile yeniden göndermelidir.
+- **Doğrulama:** Herhangi bir öğe geçersizse istek bütünüyle 422 olur ve hiçbir alan ya da olay yazılmaz. Aynı istekte tekrar eden `event_id` de 422'dir.
+- **Sıra bağımsızlığı:** Güncel BLE durumu, sunucuya varış sırasına göre değil **`occurred_at`'e göre en yeni olaydan** türetilir. Çevrimdışı tampondan geç gelen eski bir olay günlüğe yazılır ama güncel durumu ezmez.
+- **Yeniden bağlanma:** Yeni bir `connected` olayı durumu `connected` yapar. Son kesinti bilgisi (`last_ble_disconnected_at`, `last_disconnect_reason`) korunur. Kesintinin süresi geçmişte `offline_duration_ms` olarak görünür (3.14.3). Pil ve firmware aynı istekte güncellenmelidir.
+- **Profil:** Olay, kayıt anında bilekliğin atandığı profille saklanır.
+- Her çağrı `last_status_at` (sunucu saati) ve geriye uyum için `last_seen_at` alanlarını tazeler.
+- **Yetki ve cihaz durumu:**
+  - Yalnızca cihazın sahibi çağırabilir. `follower` rolü 403 alır.
+  - Başka hesabın cihazı, pasif veya emekli cihaz 404 döner.
+
+**Hesaplanan durumlar** (veritabanında saklanmaz)
+
+| Alan | Değer | Koşul |
+|---|---|---|
+| `ble_status` | `unknown` | Telefon hiç bağlantı olayı bildirmedi |
+| | `connected` | Son olay `connected` ve telefondan son **3 dakika** içinde durum bildirimi veya veri geldi |
+| | `stale` | Son olay `connected` ama telefon 3 dakikadır sessiz (telefon kapanmış, internet yok veya uygulama öldürülmüş olabilir); gerçek durum bilinmiyor |
+| | `disconnected` | Son olay `disconnected` |
+| `transfer_status` | `none` | Sunucu bu bileklikten hiç veri almadı |
+| | `active` | Son başarılı veri aktarımı son **2 dakika** içinde |
+| | `idle` | Son başarılı veri aktarımı 2 dakikadan eski |
+| `last_disconnect_unexpected` | `true` / `false` / `null` | Son kesinti `user_requested` değilse `true`; kesinti yoksa `null` |
+
+#### 3.14.2. Güncel durumu getirme
+
+**GET** `/me/devices/:deviceId/status`
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Bileklik durumu getirildi.",
+  "data": {
+    "device": {
+      "id": "1",
+      "user_id": "1",
+      "device_code": "GB-24A160B3C4D5",
+      "name": "Ülgen Akıllı Bileklik",
+      "profile_id": "12",
+      "paired_at": "2026-12-03T10:10:00.000Z",
+      "battery_level": 87,
+      "firmware_version": "1.0.1",
+      "active_activity_code": "slow_walk",
+      "applied_config_version": 3,
+      "last_seen_at": "2026-12-03T10:17:41.000Z",
+      "is_connected": true,
+      "connection": {
+        "ble_status": "connected",
+        "ble_state_changed_at": "2026-12-03T10:17:40.500Z",
+        "last_ble_connected_at": "2026-12-03T10:17:40.500Z",
+        "last_ble_disconnected_at": "2026-12-03T10:15:02.120Z",
+        "last_disconnect_reason": "link_lost",
+        "last_disconnect_unexpected": true,
+        "transfer_status": "active",
+        "last_data_received_at": "2026-12-03T10:17:45.300Z",
+        "last_status_at": "2026-12-03T10:17:41.210Z"
+      },
+      "is_active": true,
+      "created_at": "2026-12-02T12:00:00.000Z",
+      "updated_at": "2026-12-03T10:17:41.000Z"
+    },
+    "config_up_to_date": false,
+    "last_24h": {
+      "disconnect_count": 3,
+      "unexpected_disconnect_count": 2
+    }
+  }
+}
+```
+
+`last_24h`, `occurred_at`'i son 24 saat içinde olan kesintileri sayar. Sahibin pasif veya emekli cihaz kayıtları da okunabilir (geçmiş korunur). Başka hesabın cihazı 404 döner.
+
+#### 3.14.3. Bağlantı geçmişi
+
+**GET** `/me/devices/:deviceId/connection-events`
+
+Sorgu parametreleri:
+- `page`, `limit`: 1–100, varsayılan 20.
+- `event_type`: `connected` veya `disconnected`.
+- `unexpected`: `true` veya `false`.
+- `start_date`, `end_date`: `occurred_at` aralığı. Biçim §7.3 ile aynıdır; geçersiz veya ters aralık 400 döner.
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Bağlantı geçmişi getirildi.",
+  "data": {
+    "device_id": "1",
+    "events": [
+      {
+        "id": "42",
+        "device_id": "1",
+        "profile_id": "12",
+        "event_id": "5d1f0c3e-7a2b-4e8d-b6f1-9c0a2e4d6b8a",
+        "event_type": "connected",
+        "reason": null,
+        "is_unexpected": false,
+        "platform_code": null,
+        "occurred_at": "2026-12-03T10:17:40.500Z",
+        "received_at": "2026-12-03T10:17:41.210Z",
+        "offline_duration_ms": 158380
+      },
+      {
+        "id": "41",
+        "device_id": "1",
+        "profile_id": "12",
+        "event_id": "c0b8e6a2-1f4e-4a59-9d1e-2a7c3b5d6e7f",
+        "event_type": "disconnected",
+        "reason": "link_lost",
+        "is_unexpected": true,
+        "platform_code": 8,
+        "occurred_at": "2026-12-03T10:15:02.120Z",
+        "received_at": "2026-12-03T10:17:41.210Z",
+        "offline_duration_ms": null
+      }
+    ],
+    "summary": {
+      "disconnect_count": 1,
+      "unexpected_disconnect_count": 1
+    },
+    "pagination": {
+      "page": 1,
+      "limit": 20,
+      "total": 2,
+      "total_pages": 1
+    }
+  }
+}
+```
+
+- Sıralama `occurred_at` azalan.
+- `offline_duration_ms`: Bir `connected` olayından hemen önceki olay (zamana göre, tüm geçmişte) `disconnected` ise aradaki süre; değilse `null`. Filtreden önce hesaplanır.
+- `summary`: Filtrelenmiş kümedeki kesinti sayıları.
+- `received_at`: Olayın sunucuya ulaştığı an. `occurred_at` ile farkı, olayın ne kadar süre tamponda beklediğini gösterir.
+
+**Flutter akışı (öneri)**
+1. **BLE bağlandığında:** yeni `event_id` ile `connected` olayını, pil ve firmware bilgisiyle gönder.
+2. **Bağlantı sürerken:** dakikada bir `{}` veya pil bilgisiyle `POST /status` çağır. Ölçüm gönderimi `last_data_received_at`'i zaten günceller.
+3. **Kesinti olduğunda:** platformun bağlantı durumu callback'inden nedeni eşle ve `disconnected` olayını gönder. İnternet yoksa olayı yerel tampona yaz.
+4. **Uygulama açıldığında:** önceki oturum bağlıyken kapandıysa (yerelde "bağlı" olarak kalmışsa) `app_terminated` ile bilinen son anı gönder. Ardından tampondaki olayları sırayla gönder.
+
+> Bu sürümde bağlantı kesintisi bildirim (push) üretmez ve takipçiler (`follower`) geçmişi göremez. Takipçiler, profil özetindeki (§5, §14.7) `device.connection` alanıyla güncel durumu görür.
+
+### 3.15. Hesap silme
+
+**DELETE** `/users/me`
+
+Ayarlar ekranındaki "Hesabımı sil" işlemidir. Her rol (`monitored`, `follower`) kullanabilir. Uygulama sürümü eski olsa da çalışır (§17.2).
+
+Request:
+
+```json
+{
+  "password": "StrongPassword123"
+}
+```
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Hesabınız silindi.",
+  "data": {
+    "user_id": "1",
+    "deleted_at": "2026-12-03T15:40:00.000Z",
+    "data_purge_after": "2026-12-03T15:40:00.000Z",
+    "revoked_access_count": 2,
+    "deactivated_push_token_count": 1
+  }
+}
+```
+
+| Durum | HTTP |
+|---|---|
+| `password` yok veya boş | 422 |
+| Şifre yanlış | 403 (hiçbir şey değişmez) |
+| Token geçersiz veya hesap zaten silinmiş | 401 |
+| Şifre veya oturum bu sırada değişti | 409 (tekrar denenebilir) |
+
+Başarılı yanıttan sonra kullanılan erişim ve refresh token'ları geçersizdir. Uygulama yerel oturumu, push token'ını ve tamponlanmış verileri silmeli, giriş ekranına dönmelidir.
+
+**Kişisel veri politikası**
+
+Silme iki aşamalıdır.
+
+**1. Anında (tek transaction, geri alınamaz)**
+
+| Veri | İşlem |
+|---|---|
+| Kimlik | E-posta `deleted-<id>-<rastgele>@deleted.invalid`, ad "Silinmiş kullanıcı", şifre kullanılamaz yapılır. Hesap pasifleşir. E-posta adresi yeni kayıt için serbest kalır |
+| Oturumlar | Tüm refresh token'lar iptal edilir (`account_deleted`), erişim token'ları geçersizleşir. E-posta doğrulama ve şifre sıfırlama kodları silinir |
+| Erişim ilişkileri | Veri sahibi ve takipçi tarafındaki tüm bekleyen ve kabul edilmiş izinler `revoked` olur. Takipçiler veriye hemen erişemez |
+| Push | Tüm token'lar pasifleşir; token ve hash silinir. Bu hesaba gidecek ve bu hesabın olaylarından doğan kuyruktaki bildirimler iptal edilir |
+| Olaylar | Açık (`pending`, `escalated`) olaylar `cancelled` olur (`resolution_reason = account_deleted`). Geri sayım işçisi yükseltme yapmaz |
+| Profiller | Silinir. Ad `Silinmiş Profil` olur, açıklama ve fotoğraf kaldırılır; fotoğraf dosyası diskten silinir |
+| Bileklikler | Profilden ayrılır (`account_deleted`), bekleyen devirler kapanır, kayıt emekliye ayrılır. Aynı `device_code` başka hesaba eklenebilir. Bu hesaba gönderilmiş bekleyen devirler de kapanır; devir kayıtlarındaki e-posta anonimleşir |
+| Acil kişiler | Kendi listesi ve başkalarının bu hesaba bağlı kişi kayıtları pasifleşir |
+| Bildirim tercihleri | Silinir |
+
+**2. Kalıcı temizlik** (`workers/account.purge.js`, `deleted_at + ACCOUNT_DATA_RETENTION_DAYS` sonrası)
+
+Varsayılan saklama 0 gündür: temizlik işçinin ilk çalışmasında yapılır (varsayılan aralık 15 dk, `ACCOUNT_PURGE_INTERVAL_MS`). Büyük tablolar parça parça silinir. Temizlik yarıda kalırsa bir sonraki çalışmada devam eder. Silinen veriler:
+- ölçümler, olaylar, olay koşulları ve tekrar anahtarları;
+- bileklik bağlantı günlüğü ve ayar senkronizasyon kayıtları;
+- hesap ve profil eşikleri;
+- bildirimler (bu hesabın olayları ve bu hesaba gönderilenler) ile teslim ve deneme günlükleri;
+- acil kişiler, push token'ları, refresh token'ları ve erişim kayıtları.
+
+Destek taleplerinin konu ve mesaj metni silinir (`[silindi]`), işletim sistemi ve cihaz modeli temizlenir.
+
+**Kalan kayıtlar** (kişisel veri içermez)
+- Anonim kullanıcı satırı: `deleted_at`, `data_purged_at`.
+- Anonim profil ve bileklik satırları.
+- Bileklik atama ve devir geçmişi (yalnızca kimlikler ve zamanlar).
+- Destek taleplerinin kategori, hata kodu, uygulama sürümü, platform ve tarihleri.
+
+Bu kayıtlar başka hesapların geçmişindeki yabancı anahtarları ve hata istatistiklerini korumak için tutulur.
+
+**Yasal saklama değerlendirmesi**
+
+Bu bölüm hukuki görüş değildir; canlıya çıkmadan önce bir hukuk danışmanıyla teyit edilmelidir.
+
+- **Sağlık verisi (KVKK m.6, özel nitelikli):** İşleme amacı hesapla birlikte sona erer. Uygulama bir sağlık hizmet sunucusu değildir ve hasta kaydı tutma yükümlülüğü yoktur. Bu yüzden varsayılan saklama 0 gündür ve veri kalıcı silinir.
+  - Bir uyuşmazlık, resmî talep veya klinik çalışma protokolü saklama gerektirirse `ACCOUNT_DATA_RETENTION_DAYS` ile süre uzatılabilir.
+  - Bu sürede veriye hiçbir API ucundan erişilemez (hesap pasif, izinler iptal).
+- **Ticari ve vergi kayıtları (VUK, TTK):** Uygulamada ödeme ya da fatura olmadığı için kapsam dışıdır. Ücretli özellik eklenirse fatura kayıtları ayrı tutulmalı ve bu akışla silinmemelidir.
+- **Trafik ve erişim kayıtları (5651):** Altyapı (sunucu/proxy günlükleri) düzeyinde tutulur. Uygulama veritabanında IP veya erişim günlüğü yoktur.
+- **Güvenlik ve uyuşmazlık:** Yalnızca anonim silme kaydı (`users.deleted_at`) tutulur; kim olduğu bilgisi tutulmaz.
+- **Yedekler:** Veritabanı yedeklerinde silinen veri, yedeğin saklama süresi dolana kadar kalır. Yedekten geri yükleme yapılırsa `deleted_at` dolu hesaplar için temizlik yeniden çalıştırılmalıdır.
 
 ---
 
@@ -1144,6 +1461,17 @@ Response:
       "active_activity_code": "slow_walk",
       "last_seen_at": "2026-12-02T12:30:15.250Z",
       "is_connected": true,
+      "connection": {
+        "ble_status": "connected",
+        "ble_state_changed_at": "2026-12-02T12:10:00.000Z",
+        "last_ble_connected_at": "2026-12-02T12:10:00.000Z",
+        "last_ble_disconnected_at": "2026-12-02T12:08:30.000Z",
+        "last_disconnect_reason": "link_lost",
+        "last_disconnect_unexpected": true,
+        "transfer_status": "active",
+        "last_data_received_at": "2026-12-02T12:30:16.100Z",
+        "last_status_at": "2026-12-02T12:30:00.000Z"
+      },
       "created_at": "2026-12-02T12:00:00.000Z",
       "updated_at": "2026-12-02T12:30:15.250Z"
     },
@@ -2141,7 +2469,7 @@ Request:
 
 Yanıt GET ile aynı alanları taşır; updated_at kayıt zamanıdır. Kapatmak bekleyen gönderimleri de iptal eder; yeniden açmak iptal edilmiş bildirimleri yeniden göndermez.
 
-Android/iOS mesaj ve gerçek cihaz kontrol listesi: [tests/ANDROID_IOS_PUSH_CHECKLIST.md](tests/ANDROID_IOS_PUSH_CHECKLIST.md).
+Android/iOS mesaj ve gerçek cihaz kontrol listesi: [GELISTIRME_DURUMU.md → Push: Android/iOS kontrol listesi](GELISTIRME_DURUMU.md#3-push-androidios-kontrol-listesi).
 
 ---
 
@@ -2158,6 +2486,8 @@ Android/iOS mesaj ve gerçek cihaz kontrol listesi: [tests/ANDROID_IOS_PUSH_CHEC
 | 413 | `PAYLOAD_TOO_LARGE` | Yüklenen dosya (14.6) veya JSON gövdesi (100 KB) izin verilen boyutu aşıyor |
 | 409 | `CONFLICT` | Mükerrer kayıt, durum çakışması veya eşzamanlı işlem çakışması (tekrar denenebilir) |
 | 422 | `VALIDATION_ERROR` | Alan doğrulama hatası (`details` alan listesini içerir) |
+| 426 | `APP_UPDATE_REQUIRED` | Uygulama sürümü minimum desteklenen sürümün altında (§17.2); `details` güncel sürüm bilgisini içerir |
+| 429 | `TOO_MANY_REQUESTS` | Sınır aşıldı (ör. 24 saatte 20 destek talebi, §17.3) |
 | 500 | `INTERNAL_SERVER_ERROR` | Sunucu hatası |
 
 ### Örnek doğrulama hatası
@@ -2191,6 +2521,10 @@ Android/iOS mesaj ve gerçek cihaz kontrol listesi: [tests/ANDROID_IOS_PUSH_CHEC
 | `deadline_at` | Geri sayımın bitişi = sunucu kabul anı + `countdown_seconds` | Backend |
 | `created_at`, `updated_at` | Kayıt zamanları | Backend / veritabanı |
 | `last_seen_at` | Cihazdan gelen en yeni verinin `measured_at`'i veya heartbeat anı | Backend |
+| `occurred_at` (bağlantı olayı) | BLE bağlantısının kurulduğu/kesildiği an (3.14) | Telefon |
+| `ble_state_changed_at`, `last_ble_connected_at`, `last_ble_disconnected_at` | `occurred_at`'e göre en yeni ilgili bağlantı olayının anı | Telefon (backend türetir) |
+| `last_status_at` | Telefonun son durum/heartbeat bildiriminin sunucuya ulaştığı an | Backend |
+| `last_data_received_at` | Sunucunun bu bileklikten son başarılı ölçüm/olay kabul ettiği an | Backend |
 | `resolved_at`, `accepted_at`, `revoked_at`, `last_registered_at`, `last_used_at`, `sent_at`, `read_at` | İlgili işlem anı | Backend |
 
 **Cihaz saati:** ESP32'de gerçek zaman saati yoktur ve BLE paketi zaman damgası taşımaz. Bu yüzden tüm ölçüm ve olay zamanlarını telefon, paketi aldığı anda kendi UTC saatiyle damgalar. Tamponlanmış veride damga, paketin gönderildiği an değil **alındığı an** olmalıdır.
@@ -2542,6 +2876,17 @@ Tüm uçlar Bearer token ister. Silinmiş/izinsiz profil 404, geçersiz profil k
       "active_activity_code": "slow_walk",
       "last_seen_at": "2026-12-02T12:30:15.250Z",
       "is_connected": true,
+      "connection": {
+        "ble_status": "connected",
+        "ble_state_changed_at": "2026-12-02T12:10:00.000Z",
+        "last_ble_connected_at": "2026-12-02T12:10:00.000Z",
+        "last_ble_disconnected_at": "2026-12-02T12:08:30.000Z",
+        "last_disconnect_reason": "link_lost",
+        "last_disconnect_unexpected": true,
+        "transfer_status": "active",
+        "last_data_received_at": "2026-12-02T12:30:16.100Z",
+        "last_status_at": "2026-12-02T12:30:00.000Z"
+      },
       "created_at": "2026-12-02T12:00:00.000Z",
       "updated_at": "2026-12-02T12:30:15.250Z"
     },
@@ -2609,6 +2954,17 @@ Response – HTTP 201 (yeni atama) veya 200 (zaten bu profile atanmış):
       "applied_config_version": null,
       "last_seen_at": null,
       "is_connected": false,
+      "connection": {
+        "ble_status": "unknown",
+        "ble_state_changed_at": null,
+        "last_ble_connected_at": null,
+        "last_ble_disconnected_at": null,
+        "last_disconnect_reason": null,
+        "last_disconnect_unexpected": null,
+        "transfer_status": "none",
+        "last_data_received_at": null,
+        "last_status_at": null
+      },
       "is_active": true,
       "created_at": "2026-12-03T10:00:00.000Z",
       "updated_at": "2026-12-03T10:10:00.000Z"
@@ -2874,102 +3230,214 @@ Yanıt:
 
 ---
 
-## Ek A. Uygulama durumu ve veritabanı sürümü
+## 17. Uygulama sürümü ve destek
 
-Backend v1.11 bu sözleşmeyi uygular (`npm test`: 24/24, sözleşme: 20/20). Gereken veritabanı: **v2 şeması + `003` … `010`.** En kolay yol: `bash database/setup_local.sh` (durumu algılar, yedek alır, eksik geçişleri uygular).
+### 17.1. Uygulama sürümünü sorgulama
 
-| Veritabanı durumu | Uygulanacak dosyalar (sırayla, birer kez) |
+**GET** `/app/version?platform=android&version=1.2.3+45`
+
+Kimlik doğrulama gerektirmez. Uygulama açılışta (girişten önce) çağırır.
+- `platform` (zorunlu): `android` veya `ios`.
+- `version` (opsiyonel): Uygulamanın sürümü. Biçim `MAJOR.MINOR.PATCH` ve isteğe bağlı `+build` (her parça 0–9999).
+- Karşılaştırma sayısaldır (`1.10.0 > 1.4.0`). `+build` karşılaştırmada kullanılmaz.
+
+Response:
+
+```json
+{
+  "success": true,
+  "message": "Uygulama sürüm bilgisi getirildi.",
+  "data": {
+    "platform": "android",
+    "current_version": "1.1.9+7",
+    "minimum_version": "1.2.0",
+    "latest_version": "1.4.0",
+    "update_required": true,
+    "update_available": true,
+    "store_url": "https://play.google.com/store/apps/details?id=com.ulgen",
+    "message": "Yeni sürüm hazır",
+    "updated_at": "2026-12-03T15:00:00.000Z"
+  }
+}
+```
+
+- `update_required`: `version` minimum sürümün altındaysa `true`. Uygulama zorunlu güncelleme ekranı göstermelidir.
+- `update_available`: `version` en güncel sürümün altındaysa `true`. İsteğe bağlı güncelleme önerisi gösterilir.
+- `version` gönderilmezse `current_version`, `update_required` ve `update_available` `null` döner.
+- Geçersiz `platform` veya `version` 400 döner.
+
+Sürümler `app_versions` tablosunda platform başına tutulur (yönetim ucu yok; SQL ile güncellenir). Sunucu tabloyu 60 sn önbelleğe alır (`APP_VERSION_CACHE_MS`). Yanıt `Cache-Control: public, max-age=60` taşır.
+
+```sql
+UPDATE app_versions SET minimum_version = '1.2.0', latest_version = '1.4.0',
+  store_url = 'https://play.google.com/store/apps/details?id=com.ulgen', message = 'Yeni sürüm hazır'
+WHERE platform = 'android';
+```
+
+### 17.2. Uygulama sürümü kontrolü
+
+Flutter her API isteğine iki başlık ekler:
+
+```text
+X-App-Platform: android
+X-App-Version: 1.2.3+45
+```
+
+- **Sürüm minimum desteklenenin altındaysa:** istek işlenmez, `426 APP_UPDATE_REQUIRED` döner. Uygulama bu yanıtta zorunlu güncelleme ekranına geçmelidir.
+- **Başlıklar gönderilmezse:** kontrol yapılmaz. Bu, eski istemciler ve araçlar için geriye uyumluluk sağlar.
+- **Başlıklardan yalnız biri veya geçersiz değer gelirse:** 400 döner.
+- **Muaf uçlar:** `GET /health`, `GET /app/version`, `POST` ve `GET /support/tickets`, `DELETE /users/me`. Eski sürümdeki kullanıcı destek talebi açabilir ve hesabını silebilir.
+
+```json
+{
+  "success": false,
+  "message": "Uygulama sürümünüz artık desteklenmiyor; lütfen güncelleyin.",
+  "error": {
+    "code": "APP_UPDATE_REQUIRED",
+    "details": {
+      "platform": "android",
+      "current_version": "1.1.9+40",
+      "minimum_version": "1.2.0",
+      "latest_version": "1.4.0",
+      "store_url": "https://play.google.com/store/apps/details?id=com.ulgen"
+    }
+  }
+}
+```
+
+### 17.3. Destek talepleri
+
+**POST** `/support/tickets`
+
+Oturum açmış her rol talep oluşturabilir. Giriş yapamayan kullanıcı için şifre sıfırlama akışı (§3.11) kullanılır.
+
+Request:
+
+```json
+{
+  "category": "bug",
+  "subject": "Bileklik bağlantısı kopuyor",
+  "message": "Yürüyüş sırasında bağlantı sık sık kopuyor.",
+  "error_code": "BLE_GATT_133",
+  "app_version": "1.2.3+45",
+  "platform": "android",
+  "os_version": "Android 14",
+  "device_model": "Pixel 7"
+}
+```
+
+| Alan | Kural |
 |---|---|
-| Boş veritabanı | `database/schema.sql` → `migrations/003_…` → `004_…` → `005_…` → `006_…` → `007_…` → `008_…` → `009_…` → `010_…` → `011_…` |
-| v1 veritabanı | `database/preflight.sql` (kontrol) → `migrations/002_…` → `003_…` … `011_…` |
-| v2 veritabanı (002 uygulanmış) | `003_…` … `011_…` |
-| 003 veya sonrası uygulanmış | Eksik olanlar sırayla (`schema_migrations` tablosuna göre) |
+| `category` | Zorunlu: `bug`, `account`, `device`, `measurement`, `notification`, `feature_request`, `other` |
+| `subject` | Zorunlu, 1–150 karakter |
+| `message` | Zorunlu, 1–5000 karakter |
+| `error_code` | Opsiyonel teknik hata kodu: 1–64 karakter, harf/rakam ile başlar, `A-Z a-z 0-9 _ . : -` içerir. Örnekler: API `error.code` değeri (`VALIDATION_ERROR`), BLE/platform kodu (`BLE_GATT_133`), uygulama hata kimliği |
+| `app_version` | Opsiyonel, §17.1 biçimi. Gönderilmezse geçerli `X-App-Version` başlığı kullanılır |
+| `platform` | Opsiyonel `android`/`ios`. Gönderilmezse geçerli `X-App-Platform` başlığı kullanılır |
+| `os_version` | Opsiyonel, 1–50 karakter |
+| `device_model` | Opsiyonel, 1–100 karakter |
 
-`004`'ten itibaren uygulanan her geçiş `schema_migrations` tablosuna kaydedilir; `setup_local.sh` bu tabloya bakarak yalnızca eksik olanları uygular.
+Response – HTTP 201:
 
-**v2 şeması (veritabanı ekibi, `002`):**
-- `thresholds`: uyarı/kritik alanları (`hr_*_bpm`, `spo2_*_percent`, `gsr_*_delta_pct`) ve `config_version` eklendi. `is_enabled = 1` olabilmesi için 8 alanın da dolu olması gerekir. Eski `min/max_*`, `fall_impact_threshold_g` ve `stress_threshold` sütunları korunur ama API'de kullanılmaz.
-- `fall_thresholds` tablosu: `(user_id, activity_code)` anahtarlı, m/s² birimli.
-- `measurements`: `activity_code`, `config_version`, `gsr_change_pct`, `gsr_baseline_valid`, `fall_candidate`, `severity_level` ve ivme alanları (`accel_*_mps2`) eklendi.
-  - Geçersiz bayrakla dolu değer ve `heart_rate_bpm <= 0` veritabanı tarafından reddedilir.
-  - `movement`, `wear_detected`, `gsr_raw`, `stress_index`, `stress_valid` eski alanlar olarak kalır. API bunları yazmaz; `movement` varsayılanı `unknown`'dır.
-  - `gsr_valid` API'de yoktur. Backend, `gsr_change_pct` doluysa `gsr_valid = true` yazar (v2 CHECK kuralı bunu gerektirir).
-  - İvme alanları BLE telemetrisinde olmadığı için API'de kullanılmaz ve `null` kalır.
-- `events`: `manual_sos` türü eklendi. Birleşik yabancı anahtarlar, olay sahibinin cihaz sahibiyle, olayın cihazının da bağlı ölçümün cihazıyla aynı olmasını garanti eder.
+```json
+{
+  "success": true,
+  "message": "Destek talebi oluşturuldu.",
+  "data": {
+    "ticket": {
+      "id": "7",
+      "category": "bug",
+      "subject": "Bileklik bağlantısı kopuyor",
+      "message": "Yürüyüş sırasında bağlantı sık sık kopuyor.",
+      "error_code": "BLE_GATT_133",
+      "app_version": "1.2.3+45",
+      "platform": "android",
+      "os_version": "Android 14",
+      "device_model": "Pixel 7",
+      "status": "open",
+      "created_at": "2026-12-03T15:45:00.000Z",
+      "updated_at": "2026-12-03T15:45:00.000Z"
+    }
+  }
+}
+```
 
-**v2.1 ek geçişi (backend, `003`):**
-- `devices`:
-  - eklendi: `active_activity_code`, `applied_config_version`
-  - `is_active` artık "kayıt kullanımda" anlamındadır. Geçiş, mevcut tüm cihazları `TRUE` yapar (v1'de pasifleştirme işlemi yoktu).
-- `events`:
-  - eklendi: `activity_code`, `is_test`
-  - `countdown_seconds >= 0` (`manual_sos` için 0)
-  - `(user_id, event_type, status)` indeksi
-- `config_version`: kullanıcı başına tek sayaç olarak `thresholds.config_version` kullanılır. Düşme eşiği güncellendiğinde yeni değer ilgili `fall_thresholds` satırına da yazılır.
-- v1'den taşınan kullanıcıların boş (NULL) v2 eşikleri sessizce doldurulmaz. Bu kullanıcılarda `GET /me/device-config/...` 409 döner; önce `PUT /me/thresholds` gerekir. Eksik düşme eşiği satırları ilk erişimde varsayılanlarla oluşturulur.
+- Hesap başına 24 saatte en fazla 20 talep açılabilir; aşılırsa 429 döner.
+- Geçersiz alan 422 döner.
+- Talep `status` değerleri: `open`, `in_progress`, `resolved`, `closed`. Durumu destek ekibi değiştirir; bu sürümde yönetim ucu yoktur.
+- Hesap silinince talep metni silinir, teknik alanlar kalır (§3.15).
 
-**v1.3 hesap ve oturum (`004`):**
-- `users`: `role` (`monitored` / `follower`, mevcut hesaplar `monitored`), `email_verified_at`, `password_changed_at`, `token_version`.
-- `refresh_tokens`: oturum aileleri, rotasyon ve iptal nedeni. Ham token saklanmaz.
-- `auth_tokens`: tek kullanımlık e-posta doğrulama ve şifre sıfırlama kodları. Ham kod saklanmaz.
-- `schema_migrations`: uygulanan geçişlerin kaydı.
+**GET** `/support/tickets`
 
-**v1.4 profiller (`005`):**
-- `profiles`: `first_name`, `last_name`, `description`, fotoğraf bilgisi (`photo_key`, `photo_content_type`, `photo_updated_at`), `deleted_at` (yumuşak silme).
-- `photo_url` sütun değildir; fotoğraf bilgisinden üretilir. Dosyalar `UPLOAD_DIR/profile-photos/` altında, sunucunun ürettiği rastgele adla saklanır ve statik olarak sunulmaz.
-- Sahipsiz fotoğraf dosyaları (yarıda kalan yükleme, sunucu çökmesi, silinemeyen eski dosya) saatlik bir görevle silinir (`PHOTO_CLEANUP_INTERVAL_MS`, `ENABLE_PHOTO_CLEANUP`). 1 saatten yeni dosyalara dokunulmaz.
-- `UNIQUE (id, user_id)`: sonraki adımlarda cihaz/ölçüm/olay kayıtlarının "profil bu kullanıcıya ait" kuralını veritabanında da güvenceye almak için.
+Kendi talepleri, yeniden eskiye. Sorgu parametreleri: `page`, `limit`, `status`.
 
-**v1.5 bileklik–profil (`006`):**
-- `devices`: `profile_id` (+ `paired_at`), `retired_at`. `UNIQUE(profile_id)` ve `(profile_id, user_id) → profiles(id, user_id)` yabancı anahtarı: bir profilde tek bileklik, yalnızca aynı hesabın profili.
-- **Sahiplik dönemi modeli:** v2'deki `fk_events_device_owner` kısıtı (`ON UPDATE RESTRICT`) olayı olan bir cihaz kaydının sahibinin değiştirilmesine izin vermez; değiştirilseydi de eski sahibin olayları yeni sahibe geçerdi. Bu yüzden başka hesaba devirde eski kayıt `retired_at` ile kapatılır, yeni sahip için yeni kayıt açılır. Bunun için eski `uq_devices_code` kaldırıldı; `device_code` artık yalnızca kapatılmamış kayıtlar arasında benzersiz (`uq_devices_active_code`).
-- `device_assignments`: atama geçmişi (aynı anda bir bileklik ve bir profil için en fazla bir açık atama).
-- `device_transfers`: hesaplar arası devir (kod hash'i, deneme sayısı, süre, sonuç).
-- `measurements.profile_id`: ölçümün kaydedildiği andaki profil.
+Response:
 
-**v1.7 genişletilmiş ölçüm modeli (`007`):**
-- `measurements`: `fall_detected` (`BOOLEAN NULL`) ve `impact_g` (`DECIMAL(10,4) NULL`) eklendi; `movement` sütunu `NULL DEFAULT NULL` yapıldı (gönderilmeyen hareket için yapay `'unknown'` uydurulmaz).
-- Mevcut `gsr_raw`, `gsr_valid`, `stress_index`, `stress_valid`, `movement`, `wear_detected` alanları opsiyonel olarak yazılabilir ve ölçüm okuma uçlarında döndürülür.
-- Yinelenen sütun açılmadı: `/measurements/batch` içindeki `heart_rate`, `spo2`, `gsr_change`, `fall_candidate`, `level` alanları doğrudan `heart_rate_bpm`, `spo2_percent`, `gsr_change_pct`, `fall_candidate`, `severity_level` sütunlarına eşlenir.
+```json
+{
+  "success": true,
+  "message": "Destek talepleri getirildi.",
+  "data": {
+    "tickets": [
+      {
+        "id": "7",
+        "category": "bug",
+        "subject": "Bileklik bağlantısı kopuyor",
+        "message": "Yürüyüş sırasında bağlantı sık sık kopuyor.",
+        "error_code": "BLE_GATT_133",
+        "app_version": "1.2.3+45",
+        "platform": "android",
+        "os_version": "Android 14",
+        "device_model": "Pixel 7",
+        "status": "open",
+        "created_at": "2026-12-03T15:45:00.000Z",
+        "updated_at": "2026-12-03T15:45:00.000Z"
+      }
+    ],
+    "pagination": {
+      "page": 1,
+      "limit": 20,
+      "total": 1,
+      "total_pages": 1
+    }
+  }
+}
+```
 
-**Henüz yapılmayanlar**
+**GET** `/support/tickets/{ticket_id}`
 
-| İş | Kapsam |
-|---|---|
-| Bildirim gönderimi | FCM (push) ve SMS sağlayıcı işçisi; `sent_at`, `provider_message_id`, `last_used_at`. Bildirimler şu an yalnızca `queued` olarak kaydedilir. |
-| E-posta gönderimi | SMTP veya e-posta sağlayıcısı. Şu an geliştirme ortamında e-postalar sunucu günlüğüne yazılır. |
-| İstek sınırlama | `/auth/login`, `/auth/forgot-password`, `/auth/verify-email/resend` ve `PUT /devices/{device_id}/transfer` (`initiate`/`accept`) için IP/hesap bazlı hız sınırı. |
+Başkasının talebi 404 döner.
 
-**Firmware tarafında önerilen işler** (backend'i bloke etmez)
-1. Tekil cihaz kimliği yayınla (3.4).
-2. Ayar karakteristiği için BLE bonding/şifreleme (2.5).
-3. "Ölçüm yetersiz" için ayrı `level` kodu (şu an `0` ile karışıyor).
+Response:
 
-**Son not:** Veritabanında olmayan bir alan, migration uygulanmadan mevcut tabloya aitmiş gibi API cevabına eklenmemelidir.
+```json
+{
+  "success": true,
+  "message": "Destek talebi getirildi.",
+  "data": {
+    "ticket": {
+      "id": "7",
+      "category": "bug",
+      "subject": "Bileklik bağlantısı kopuyor",
+      "message": "Yürüyüş sırasında bağlantı sık sık kopuyor.",
+      "error_code": "BLE_GATT_133",
+      "app_version": "1.2.3+45",
+      "platform": "android",
+      "os_version": "Android 14",
+      "device_model": "Pixel 7",
+      "status": "open",
+      "created_at": "2026-12-03T15:45:00.000Z",
+      "updated_at": "2026-12-03T15:45:00.000Z"
+    }
+  }
+}
+```
 
-### v1.8 veritabanı ve doğrulama
+---
 
-Gereken şema: `schema.sql` + `003–008`. `008_profile_access.sql`: izin profili ve birleşik sahiplik FK'si; mevcut izinlerin aktif profillere durum/zaman korunarak dönüşümü; olaylarda kalıcı profil bağı ve ölçümden güvenilir backfill. Profili bilinmeyen tarihsel veriler sahipte kalır, yakına açılmaz. DDL otomatik commit yapar; uygulama yazmaları durdurulup yedek alınarak bir kez uygulanmalıdır. Kurulum betiği eksik geçişi algılar.
+## Ek A. Veritabanı sürümü
 
-İzole doğrulama: entegrasyon 21/21; geçiş verilerinin korunması `tests/profile-access-migration.check.mjs` ile ayrıca doğrulanır.
-
-### v1.9 veritabanı ve doğrulama
-
-`009_profile_thresholds_sync.sql`: `profile_thresholds`, `profile_fall_thresholds`, `device_config_sync`; atama bağlamına birleşik FK. Hesap tabloları geriye uyum ve yeni profil başlangıcı için korunur. `008` sonrası uygulanır, eski heartbeat sürüm beyanlarını temizler, başarılı senkronizasyon uydurmaz. DDL otomatik commit yapar; yazma trafiğini durdurun, yedek alın ve bir kez uygulayın.
-
-İzole MySQL 9.4 doğrulaması: entegrasyon 22/22, sözleşme 18/18. `tests/profile-config-migration.check.mjs` ayrı geçici DB'de mevcut/NULL eşikleri, sürüm ve tarih korumayı, özel düşme ayarlarını, varsayılanları ve atama FK'sini doğrular.
-
-### v1.10 veritabanı ve doğrulama
-
-`010_event_lifecycle.sql`: event severity/açıklama/koşul tarihleri ve nullable warning deadline, `event_conditions`, `event_ingestions`; iki olay anahtarı sütununda aynı binary collation. Eski olay kimliği/durumu/deadline/ölçüm bağları/tarihleri korunur; geçmiş kritik önem eski backend davranışından taşınır, bilinmeyen açıklama/iyileşme uydurulmaz. Son bilinen kapalı olayın koşulu otomatik bitmiş sayılmaz. `tests/event-lifecycle-migration.check.mjs` bu dönüşümü ve FK/CHECK/Unicode anahtar kurallarını ayrı geçici DB'de doğrular.
-
-İzole MySQL 9.4: entegrasyon 23/23, sözleşme 20/20. Bildirim kayıtları hâlâ kuyruktur; FCM/SMS sağlayıcı işçisi bu adıma dahil değildir.
-
-### v1.11 erişim ilişkileri doğrulaması
-
-Yeni migration yok; son şema 010. Adım 9, mevcut profil izni modeline toplu seçim ve istenen yol uyumunu ekler. İzole/gerçek test DB doğrulamasında 24 grup; sözleşmede 20 GET ucu. Çoklu seçim atomikliği, alıcı dışındaki yanıt yasağı, N:M ilişki, canlı yeni örnek, tüm profil/legacy okuma kapsamları, no-store/conditional GET, aynı JWT ile iptal ve kabul/iptal yarışı kapsanır.
-
-
-### v1.12 push bildirimleri
-
-011 geçişi zorunlu; ayrıntılar bölüm 10–11. İzole DB üzerinde 25/25 test, 21/21 GET sözleşmesi ve 010→011 geçmiş veri dönüşümü doğrulandı. Gerçek DB 011 ve ulgen_test 25/25 + 21/21 doğrulandı; sağlayıcı ve fiziksel cihaz testleri bekliyor.
+Backend v1.14 bu sözleşmeyi uygular. Gereken veritabanı: **v2 şeması (`schema.sql`) + `003` … `013`**.
+- Kurulum ve güncelleme: `bash database/setup_local.sh`. Betik durumu algılar, yedek alır ve eksik migration'ları uygular.
+- Migration listesi, tablo değişiklikleri ve veri kuralları: [database/README.md](database/README.md).
+- Bu sözleşmede yer alan her alan bir migration ile veritabanında bulunur. Migration uygulanmadan hiçbir alan API yanıtına eklenmez.

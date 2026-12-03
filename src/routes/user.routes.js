@@ -12,6 +12,8 @@ router.use(authenticateUser);
 
 // Geriye dönük uyumluluk: GET /users/me = GET /me
 router.get('/me', UserController.getMe);
+// Hesap silme (endpoint.md §3.15): her rol, şifre doğrulamasıyla
+router.delete('/me', UserController.deleteMe);
 
 // Veri sahibi yalnız kendi hesabı adına davet gönderebilir. Viewer okuma izni yazma yetkisi vermez.
 router.post('/:ownerId/access', requireRole('monitored'), AccessController.requestAccess);

@@ -92,7 +92,7 @@ const photoPath = (key) => {
 
 // Dosya silme hatası işlemi bozmasın (ör. dosya zaten yok); yalnızca günlüğe yazılır.
 // Silinemeyen dosyaları saatlik temizlik görevi toplar (workers/photo.cleanup.js).
-const removePhotoFile = async (key) => {
+export const removePhotoFile = async (key) => {
   if (!key) return;
   try {
     await fs.unlink(photoPath(key));

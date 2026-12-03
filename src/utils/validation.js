@@ -134,6 +134,33 @@ export const readClientTimestamp = (errors, body, field, { index, now = Date.now
   return d;
 };
 
+// Liste filtreleri için sorgu tarihi: YYYY-MM-DD veya saat dilimli ISO 8601; geçersiz takvim/saat 400.
+const QUERY_DATE_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2})))?$/;
+export const parseQueryDate = (query, key) => {
+  const raw = query?.[key];
+  if (raw === undefined) return null;
+  const invalid = () => new AppError(`Geçersiz ${key}.`, HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
+  if (typeof raw !== 'string' || !raw.trim()) throw invalid();
+  const d = new Date(raw);
+  const m = QUERY_DATE_REGEX.exec(raw);
+  if (!m || !Number.isFinite(d.getTime()) || d.getUTCFullYear() < 1000 || d.getUTCFullYear() > 9999) throw invalid();
+  const cal = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (
+    cal.getUTCFullYear() !== Number(m[1]) ||
+    cal.getUTCMonth() + 1 !== Number(m[2]) ||
+    cal.getUTCDate() !== Number(m[3]) ||
+    Number(m[4] || 0) > 23 ||
+    Number(m[5] || 0) > 59 ||
+    Number(m[6] || 0) > 59 ||
+    Number(m[7] || 0) > 23 ||
+    Number(m[8] || 0) > 59
+  ) {
+    throw invalid();
+  }
+  return d;
+};
+
 // Değer/geçerlilik bayrağı çifti: valid=true ⇒ değer aralıkta, valid=false ⇒ değer null. -1 asla kabul edilmez.
 export const readValidatedValue = (errors, body, valueField, validField, { min, max, index }) => {
   const valid = readBoolean(errors, body, validField, { index });

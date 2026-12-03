@@ -26,7 +26,7 @@ import {
   readValidatedValue,
 } from '../utils/validation.js';
 import { lockUserRow } from './assignment.helpers.js';
-import { isConnected } from './device.service.js';
+import { formatConnection, isConnected, touchDataReceived } from './device.service.js';
 import { EventService, buildServerEventKey } from './event.service.js';
 
 export const formatMeasurement = (row) => ({
@@ -453,6 +453,8 @@ export class MeasurementService {
       }
 
       await touchDeviceLastSeen(conn, device.id, maxMeasured, now);
+      // Yeni veya tekrar gönderilmiş (duplicate) öğe: telefon → sunucu aktarımı başarılı.
+      if (results.some((r) => r.status === 'created' || r.status === 'duplicate')) await touchDataReceived(conn, device.id);
       const count = (s) => results.filter((r) => r.status === s).length;
       return {
         device_id: device.id,
@@ -572,6 +574,7 @@ export class MeasurementService {
       }
 
       await touchDeviceLastSeen(conn, deviceId, maxMeasured, now);
+      if (results.some((r) => r.status === 'saved' || r.status === 'duplicate')) await touchDataReceived(conn, deviceId);
       const count = (s) => results.filter((r) => r.status === s).length;
       return {
         profile_id: profileId,
@@ -673,7 +676,9 @@ export class MeasurementService {
     const eventScope = readScope(userId, scope, { owner: 'e.user_id', profile: 'e.profile_id' });
     const latest = await this.getLatestRow(userId, scope);
     const [deviceRows] = await pool.execute(
-      `SELECT id, name, battery_level, active_activity_code, last_seen_at, created_at, updated_at
+      `SELECT id, name, battery_level, active_activity_code, last_seen_at, ble_state, ble_state_changed_at,
+         last_ble_connected_at, last_ble_disconnected_at, last_disconnect_reason, last_status_at,
+         last_data_received_at, created_at, updated_at
        FROM devices d WHERE ${deviceScope.sql} AND is_active = TRUE AND retired_at IS NULL
        ORDER BY last_seen_at IS NULL, last_seen_at DESC, id DESC LIMIT 1`,
       deviceScope.params
@@ -714,6 +719,7 @@ export class MeasurementService {
             active_activity_code: dev.active_activity_code ?? null,
             last_seen_at: toIsoUtc(dev.last_seen_at),
             is_connected: isConnected(dev.last_seen_at),
+            connection: formatConnection(dev),
             created_at: toIsoUtc(dev.created_at),
             updated_at: toIsoUtc(dev.updated_at),
           }

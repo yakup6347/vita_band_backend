@@ -45,4 +45,31 @@ export class DeviceController {
       return next(error);
     }
   }
+
+  static async reportStatus(req, res, next) {
+    try {
+      const data = await DeviceService.reportStatus(req.device, req.body || {});
+      return sendSuccess(res, data, 'Bileklik durumu güncellendi.');
+    } catch (error) {
+      return next(error);
+    }
+  }
+
+  static async getStatus(req, res, next) {
+    try {
+      const data = await DeviceService.getStatus(req.user.id, req.params.deviceId);
+      return sendSuccess(res, data, 'Bileklik durumu getirildi.');
+    } catch (error) {
+      return next(error);
+    }
+  }
+
+  static async listConnectionEvents(req, res, next) {
+    try {
+      const data = await DeviceService.listConnectionEvents(req.user.id, req.params.deviceId, req.query);
+      return sendSuccess(res, data, 'Bağlantı geçmişi getirildi.');
+    } catch (error) {
+      return next(error);
+    }
+  }
 }

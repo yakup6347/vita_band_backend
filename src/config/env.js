@@ -14,6 +14,17 @@ const positiveInt = (name, fallback) => {
   return parseInt(raw, 10);
 };
 
+// Sıfır veya pozitif tamsayı ortam değişkeni
+const nonNegativeInt = (name, fallback) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^\d+$/.test(raw.trim())) {
+    console.warn(`⚠️ ${name}="${raw}" geçersiz (0 veya pozitif tamsayı olmalı); varsayılan ${fallback} kullanılıyor.`);
+    return fallback;
+  }
+  return parseInt(raw, 10);
+};
+
 const jwtExpiresRaw = process.env.JWT_EXPIRES_IN || '3600';
 const jwtExpiresSec = /^\d+$/.test(jwtExpiresRaw) ? parseInt(jwtExpiresRaw, 10) : 3600;
 
@@ -52,5 +63,11 @@ export const env = {
   ENABLE_PUSH_WORKER: process.env.ENABLE_PUSH_WORKER === 'true',
   PUSH_WORKER_INTERVAL_MS: positiveInt('PUSH_WORKER_INTERVAL_MS',2000),
   PUSH_SEND_TIMEOUT_MS: positiveInt('PUSH_SEND_TIMEOUT_MS',10000),
+  // Hesap silme sonrası sağlık/kişisel verinin kalıcı temizliği (endpoint.md §3.15). 0 = ilk çalışmada temizle.
+  ACCOUNT_DATA_RETENTION_DAYS: nonNegativeInt('ACCOUNT_DATA_RETENTION_DAYS', 0),
+  ENABLE_ACCOUNT_PURGE: process.env.ENABLE_ACCOUNT_PURGE !== 'false',
+  ACCOUNT_PURGE_INTERVAL_MS: positiveInt('ACCOUNT_PURGE_INTERVAL_MS', 15 * 60 * 1000),
+  // app_versions tablosu bellekte bu süre önbelleğe alınır (endpoint.md §17.1)
+  APP_VERSION_CACHE_MS: positiveInt('APP_VERSION_CACHE_MS', 60 * 1000),
   IS_PROD: process.env.NODE_ENV === 'production',
 };

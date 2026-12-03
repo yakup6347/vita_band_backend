@@ -14,8 +14,9 @@ import {
 import { env } from '../config/env.js';
 import { isIdString, parsePagination, toBool, toIsoUtc, toNum, toStringId } from '../utils/apiResponse.js';
 import { withTransaction } from '../utils/db.js';
-import { FieldErrors, readActivityCode, readClientTimestamp, readString } from '../utils/validation.js';
+import { FieldErrors, parseQueryDate, readActivityCode, readClientTimestamp, readString } from '../utils/validation.js';
 import { lockUserRow } from './assignment.helpers.js';
+import { touchDataReceived } from './device.service.js';
 
 export const formatEvent = (row) => ({
   id: toStringId(row.id),
@@ -207,6 +208,7 @@ export class EventService {
       if (alias) {
         const row = await getEventRow(conn,alias.event_id);
         if (row.event_type !== body.event_type || (alias.payload_hash !== null && alias.payload_hash !== hash)) throw conflict('Aynı event_key farklı olay verisiyle kayıtlı.');
+        await touchDataReceived(conn,dev.id);
         return {created:false,data:{deduplicated:true,event:formatEvent(row)}};
       }
       let measurementId = null;
@@ -217,6 +219,7 @@ export class EventService {
         measurementId = m.id;
       }
       const result = await this.observeCondition(conn,{userId:device.user_id,deviceId:dev.id,profileId:dev.profile_id,eventType:body.event_type,activityCode,measurementId,eventKey,observedAt:detectedAt,severity:'critical',description,source:'phone',payloadHash:hash});
+      await touchDataReceived(conn,dev.id);
       return {created:result.created,data:{deduplicated:!result.created,event:formatEvent(result.row)}};
     });
   }
@@ -232,16 +235,7 @@ export class EventService {
         where.push(`e.${key} = ?`); params.push(query[key]);
       }
     }
-    const date = key => {
-      if (query[key] === undefined) return null;
-      if (typeof query[key] !== 'string' || !query[key].trim()) throw new AppError(`Geçersiz ${key}.`,HTTP_STATUS.BAD_REQUEST,ERROR_CODES.BAD_REQUEST);
-      const d = new Date(query[key]);
-      const match = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2})))?$/.exec(query[key]);
-      const validCalendar = match && new Date(Date.UTC(Number(match[1]),Number(match[2])-1,Number(match[3])));
-      if (!Number.isFinite(d.getTime()) || d.getUTCFullYear() < 1000 || d.getUTCFullYear() > 9999 || !match || validCalendar.getUTCFullYear() !== Number(match[1]) || validCalendar.getUTCMonth()+1 !== Number(match[2]) || validCalendar.getUTCDate() !== Number(match[3]) || Number(match[4] || 0) > 23 || Number(match[5] || 0) > 59 || Number(match[6] || 0) > 59 || Number(match[7] || 0) > 23 || Number(match[8] || 0) > 59) throw new AppError(`Geçersiz ${key}.`,HTTP_STATUS.BAD_REQUEST,ERROR_CODES.BAD_REQUEST);
-      return d;
-    };
-    const start = date('start_date'), end = date('end_date');
+    const start = parseQueryDate(query,'start_date'), end = parseQueryDate(query,'end_date');
     if (start && end && start > end) throw new AppError('start_date end_date sonrasında olamaz.',HTTP_STATUS.BAD_REQUEST,ERROR_CODES.BAD_REQUEST);
     if (start) { where.push('e.detected_at >= ?'); params.push(start); }
     if (end) { where.push('e.detected_at <= ?'); params.push(end); }

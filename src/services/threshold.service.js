@@ -107,7 +107,7 @@ const assertActivityCode = (code) => {
 };
 
 // Eksik eşik satırlarını firmware varsayılanlarıyla oluşturur. Mevcut satırlara dokunmaz
-// (v1'den taşınan kullanıcıların NULL v2 alanları sessizce doldurulmaz; BACKEND_NOTLARI.md).
+// (v1'den taşınan kullanıcıların NULL v2 alanları sessizce doldurulmaz; database/README.md §4).
 export const ensureUserConfig = async (conn, userId) => {
   await conn.execute(
     `INSERT IGNORE INTO thresholds (user_id, ${THRESHOLD_FIELDS.join(', ')}, is_enabled, config_version)
