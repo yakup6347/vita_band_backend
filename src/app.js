@@ -15,6 +15,13 @@ const app = express();
 // Güvenlik ve ara katmanlar (Swagger UI inline script/style desteği için CSP kapalı)
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors({ origin: env.CORS_ORIGIN, credentials: true }));
+// API yanıtları varsayılan olarak önbelleğe alınmaz; gövde ayrıştırma hataları (400/413) kimlik doğrulamadan
+// önce döndüğü için başlık burada konur. Önbelleklenebilir uçlar (ör. /app/version) kendi başlığını yazar.
+app.use('/api/v1', (_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  res.vary('Authorization');
+  next();
+});
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -48,7 +55,7 @@ app.get('/', (_req, res) => {
       documentation: '/api-docs',
       openapi_json: '/api-docs.json',
       health: '/api/v1/health',
-      version: '1.14.0',
+      version: '1.15.0',
     },
     'ÜLGEN IoT Backend API Servisi Çalışıyor.'
   );

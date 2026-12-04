@@ -14,7 +14,7 @@ import {
 import { env } from '../config/env.js';
 import { isIdString, parsePagination, toBool, toIsoUtc, toNum, toStringId } from '../utils/apiResponse.js';
 import { withTransaction } from '../utils/db.js';
-import { FieldErrors, parseQueryDate, readActivityCode, readClientTimestamp, readString } from '../utils/validation.js';
+import { FieldErrors, fieldError, parseQueryDate, readActivityCode, readClientTimestamp, readString } from '../utils/validation.js';
 import { lockUserRow } from './assignment.helpers.js';
 import { touchDataReceived } from './device.service.js';
 
@@ -191,7 +191,8 @@ export class EventService {
   static async createFromPhone(device,body = {}) {
     const e = new FieldErrors();
     const eventKey = readString(e,body,'event_key',{max:64});
-    if (typeof eventKey === 'string' && /^srv-/i.test(eventKey)) e.add('event_key','srv- öneki sunucu ölçüm olayları için ayrılmıştır.');
+    if (typeof body.event_key === 'string' && body.event_key !== body.event_key.trim()) e.add('event_key','Başta veya sonda boşluk olamaz; anahtar birebir korunur ve kırpılmaz.');
+    else if (typeof eventKey === 'string' && /^srv-/i.test(eventKey)) e.add('event_key','srv- öneki sunucu ölçüm olayları için ayrılmıştır.');
     if (!PHONE_EVENT_TYPES.includes(body.event_type)) e.add('event_type',`Telefon yalnızca ${PHONE_EVENT_TYPES.join(', ')} gönderebilir.`);
     const detectedAt = readClientTimestamp(e,body,'detected_at');
     const activityCode = readActivityCode(e,body,'activity_code');
@@ -214,7 +215,7 @@ export class EventService {
       let measurementId = null;
       if (sampleId !== null) {
         const [[m]] = await conn.execute('SELECT id,profile_id FROM measurements WHERE device_id = ? AND sample_id = ?',[dev.id,sampleId]);
-        if (!m) throw new AppError('İlgili ölçüm bulunamadı.',HTTP_STATUS.UNPROCESSABLE_ENTITY,ERROR_CODES.VALIDATION_ERROR);
+        if (!m) throw fieldError('measurement_sample_id','İlgili ölçüm bulunamadı.');
         if (String(m.profile_id) !== String(dev.profile_id)) throw conflict('İlgili ölçüm cihazın güncel profiline ait değil.');
         measurementId = m.id;
       }
@@ -261,7 +262,7 @@ export class EventService {
 
   static async updateEventStatus(userId,eventId,{action,resolution_reason} = {}) {
     if (!isIdString(eventId)) throw new AppError('Geçersiz olay kimliği.',HTTP_STATUS.BAD_REQUEST,ERROR_CODES.BAD_REQUEST);
-    if (!['cancel','resolve'].includes(action)) throw new AppError("action 'cancel' veya 'resolve' olmalıdır.",HTTP_STATUS.UNPROCESSABLE_ENTITY,ERROR_CODES.VALIDATION_ERROR);
+    if (!['cancel','resolve'].includes(action)) throw fieldError('action',"action 'cancel' veya 'resolve' olmalıdır.");
     const e = new FieldErrors();
     const reason = readString(e,{resolution_reason},'resolution_reason',{max:255,optional:true}); e.throwIfAny();
     return withTransaction(async conn => {

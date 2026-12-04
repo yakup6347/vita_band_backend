@@ -187,6 +187,7 @@ export class DeviceService {
 
   // Tüm alanlar opsiyonel; gönderilmeyen alan değişmez (endpoint.md §3.7).
   static async heartbeat(device, body = {}) {
+    assertJsonObject(body);
     const e = new FieldErrors();
     const snapshot = readStatusSnapshot(e, body);
     e.throwIfAny('Cihaz durumu doğrulanamadı.');
@@ -215,6 +216,7 @@ export class DeviceService {
 
   // POST /me/devices/:deviceId/status (endpoint.md §3.14): anlık durum + BLE bağlantı olayları.
   static async reportStatus(device, body = {}) {
+    assertJsonObject(body);
     const e = new FieldErrors();
     const snapshot = readStatusSnapshot(e, body);
     const events = readConnectionEvents(e, body);
@@ -448,6 +450,13 @@ const applyStatusSnapshot = async (conn, deviceId, { sets, params, activityChang
   }
 };
 
+// Gövde dizi veya ilkel değer olamaz (POST /measurements ile aynı kural, endpoint.md §1).
+const assertJsonObject = (body) => {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new AppError('İstek gövdesi bir JSON nesnesi olmalıdır.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
+  }
+};
+
 const EVENT_ID_REGEX = /^[\x21-\x7E]{1,64}$/;
 const readConnectionEvents = (e, body) => {
   if (!Object.prototype.hasOwnProperty.call(body, 'connection_events') || body.connection_events === undefined) return [];
@@ -462,7 +471,7 @@ const readConnectionEvents = (e, body) => {
       e.add('connection_events', 'Her öğe bir JSON nesnesi olmalıdır.', index);
       return null;
     }
-    const eventId = typeof item.event_id === 'string' ? item.event_id.trim() : item.event_id;
+    const eventId = item.event_id; // Kırpılmaz: baş/son boşluk regex ile reddedilir (sessiz normalleştirme yok)
     if (typeof eventId !== 'string' || !EVENT_ID_REGEX.test(eventId)) {
       e.add('event_id', '1-64 karakter, boşluksuz ASCII olmalıdır.', index);
     } else if (seen.has(eventId)) {

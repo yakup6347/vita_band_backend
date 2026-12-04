@@ -16,6 +16,7 @@ import { isIdString, parsePagination, toBool, toIsoUtc, toNum, toStringId } from
 import { withTransaction } from '../utils/db.js';
 import {
   FieldErrors,
+  parseQueryDate,
   readActivityCode,
   readBinaryFlag,
   readBoolean,
@@ -391,11 +392,38 @@ const touchDeviceLastSeen = async (conn, deviceId, maxMeasured, now) => {
   ]);
 };
 
-const latestValidQuery = (valueCol, validCol, scopeSql) =>
-  `SELECT m.${valueCol} AS value, m.measured_at
-   FROM measurements m JOIN devices d ON m.device_id = d.id
-   WHERE ${scopeSql} AND m.${validCol} = TRUE AND m.${valueCol} IS NOT NULL
-   ORDER BY m.measured_at DESC, m.id DESC LIMIT 1`;
+// --- Okuma sorgu planları (QA L5/L7: 300 bin satırlı bileklikte 'son ölçüm' 3,4 sn sürüyordu) ---
+// devices üzerinden JOIN edilince MySQL kullanıcının tüm ölçümlerini okuyup sıralıyor (filesort).
+// Sabit profile_id / device_id ile (measured_at) indeksi ters taranır ve LIMIT anında durur.
+const ORDER_NEWEST = 'ORDER BY m.measured_at DESC, m.id DESC';
+const fromByProfile = 'measurements m FORCE INDEX (idx_measurements_profile_time) STRAIGHT_JOIN devices d ON m.device_id = d.id';
+const fromByDevice = 'measurements m FORCE INDEX (idx_measurements_device_time) STRAIGHT_JOIN devices d ON m.device_id = d.id';
+
+const userDeviceIds = async (userId) => {
+  const [rows] = await pool.execute('SELECT id FROM devices WHERE user_id = ? ORDER BY id', [userId]);
+  return rows.map((r) => String(r.id));
+};
+
+// Kapsamdaki en yeni satır (extraSql: ek filtre, ör. geçerli değer). Profil kapsamı tek ters tarama;
+// kullanıcı kapsamı bileklik başına bir ters tarama + UNION ALL ile birleşir.
+const newestRow = async (userId, scope, columns, extraSql = 'TRUE') => {
+  const scoped = readScope(userId, scope);
+  if (scope.profileId !== undefined) {
+    const [rows] = await pool.execute(
+      `SELECT ${columns} FROM ${fromByProfile} WHERE ${scoped.sql} AND ${extraSql} ${ORDER_NEWEST} LIMIT 1`,
+      scoped.params
+    );
+    return rows[0];
+  }
+  const ids = await userDeviceIds(userId);
+  if (ids.length === 0) return undefined;
+  const part = `(SELECT ${columns}, m.id AS __id FROM ${fromByDevice} WHERE m.device_id = ? AND ${scoped.sql} AND ${extraSql} ${ORDER_NEWEST} LIMIT 1)`;
+  const [rows] = await pool.execute(
+    `SELECT * FROM (${ids.map(() => part).join(' UNION ALL ')}) x ORDER BY x.measured_at DESC, x.__id DESC LIMIT 1`,
+    ids.flatMap((id) => [id, ...scoped.params])
+  );
+  return rows[0];
+};
 
 export class MeasurementService {
   // POST /me/devices/:deviceId/measurements (endpoint.md §4.1 — v1.2 geriye dönük uyumlu uç)
@@ -589,10 +617,9 @@ export class MeasurementService {
   }
 
   static async getLastValidValues(userId, scope = {}) {
-    const scoped = readScope(userId, scope);
     const pick = async (valueCol, validCol) => {
-      const [rows] = await pool.execute(latestValidQuery(valueCol, validCol, scoped.sql), scoped.params);
-      return rows[0] ? { value: toNum(rows[0].value), measured_at: toIsoUtc(rows[0].measured_at) } : null;
+      const row = await newestRow(userId, scope, `m.${valueCol} AS value, m.measured_at`, `m.${validCol} = TRUE AND m.${valueCol} IS NOT NULL`);
+      return row ? { value: toNum(row.value), measured_at: toIsoUtc(row.measured_at) } : null;
     };
     return {
       heart_rate_bpm: await pick('heart_rate_bpm', 'heart_rate_valid'),
@@ -602,13 +629,9 @@ export class MeasurementService {
   }
 
   static async getLatestRow(userId, scope = {}) {
-    const scoped = readScope(userId, scope);
-    const [rows] = await pool.execute(
-      `SELECT m.* FROM measurements m JOIN devices d ON m.device_id = d.id
-       WHERE ${scoped.sql} ORDER BY m.measured_at DESC, m.id DESC LIMIT 1`,
-      scoped.params
-    );
-    return rows[0];
+    const row = await newestRow(userId, scope, 'm.*');
+    if (row) delete row.__id;
+    return row;
   }
 
   static async getLatestMeasurement(userId, scope = {}) {
@@ -621,19 +644,16 @@ export class MeasurementService {
 
   static async getMeasurementHistory(userId, query = {}, scope = {}) {
     const { page, limit, offset } = parsePagination(query);
+    if (!Number.isSafeInteger(offset)) {
+      throw new AppError('Sayfalama aralığı geçersiz.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
+    }
     const scoped = readScope(userId, scope);
     const where = [scoped.sql];
     const params = [...scoped.params];
 
-    const parseDate = (name) => {
-      const d = new Date(query[name]);
-      if (Number.isNaN(d.getTime())) {
-        throw new AppError(`Geçersiz ${name} parametresi.`, HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
-      }
-      return d;
-    };
-    const start = query.start_date ? parseDate('start_date') : null;
-    const end = query.end_date ? parseDate('end_date') : null;
+    // Takvim ve saat dilimi doğrulaması ortak (30 Şubat, saat dilimsiz tarih-saat → 400)
+    const start = parseQueryDate(query, 'start_date');
+    const end = parseQueryDate(query, 'end_date');
     if (start && end && start > end) {
       throw new AppError('start_date, end_date değerinden sonra olamaz.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
     }
@@ -652,15 +672,26 @@ export class MeasurementService {
       where.push('m.device_id = ?');
       params.push(query.device_id);
     }
+    // Plan seçimi (yukarıdaki not): profil kapsamı profil indeksi; tek bileklik (filtre veya kullanıcının tek
+    // bilekliği) bileklik indeksi. Çok bileklikli kullanıcı kapsamı birleşik sıralama gerektirir (GELISTIRME_DURUMU §2).
+    let from = 'measurements m JOIN devices d ON m.device_id = d.id';
+    if (scope.profileId !== undefined) {
+      from = fromByProfile;
+    } else if (query.device_id !== undefined) {
+      from = fromByDevice;
+    } else {
+      const ids = await userDeviceIds(userId);
+      if (ids.length === 1) {
+        where.push('m.device_id = ?');
+        params.push(ids[0]);
+        from = fromByDevice;
+      }
+    }
     const whereSql = where.join(' AND ');
 
-    const [[{ total }]] = await pool.execute(
-      `SELECT COUNT(*) AS total FROM measurements m JOIN devices d ON m.device_id = d.id WHERE ${whereSql}`,
-      params
-    );
+    const [[{ total }]] = await pool.execute(`SELECT COUNT(*) AS total FROM ${from} WHERE ${whereSql}`, params);
     const [rows] = await pool.query(
-      `SELECT m.* FROM measurements m JOIN devices d ON m.device_id = d.id
-       WHERE ${whereSql} ORDER BY m.measured_at DESC, m.id DESC LIMIT ? OFFSET ?`,
+      `SELECT m.* FROM ${from} WHERE ${whereSql} ${ORDER_NEWEST} LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
 

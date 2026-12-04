@@ -28,6 +28,11 @@ const nonNegativeInt = (name, fallback) => {
 const jwtExpiresRaw = process.env.JWT_EXPIRES_IN || '3600';
 const jwtExpiresSec = /^\d+$/.test(jwtExpiresRaw) ? parseInt(jwtExpiresRaw, 10) : 3600;
 
+// Canlı ortamda sabit/varsayılan JWT sırrıyla çalışmak herkesin token üretebilmesi demektir: başlatmayı durdur.
+if (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32)) {
+  throw new Error('NODE_ENV=production iken JWT_SECRET en az 32 karakter olarak tanımlanmalıdır.');
+}
+
 export const env = {
   PORT: parseInt(process.env.PORT || '3000', 10),
   NODE_ENV: process.env.NODE_ENV || 'development',

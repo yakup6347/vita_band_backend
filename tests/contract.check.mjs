@@ -33,7 +33,15 @@ const [[pu]] = await pool.query("SELECT u.id, MIN(p.id) pid FROM users u JOIN pr
 const [[ev]] = await pool.query('SELECT MIN(id) id FROM events WHERE user_id = ?', [u.id]);
 const [[dc]] = await pool.query('SELECT user_id, device_id FROM device_connection_events ORDER BY id LIMIT 1');
 const [[st]] = await pool.query('SELECT user_id, id FROM support_tickets WHERE content_deleted_at IS NULL ORDER BY id LIMIT 1');
-const tok = (id) => generateToken({ userId: String(id) });
+// Erişim token'ı yalnızca açık bir oturum ailesiyle (fid) ve güncel token_version (tv) ile geçerlidir.
+const toks = {};
+for (const id of new Set([u.id, v.id, pu.id, dc.user_id, st.user_id].map(String))) {
+  const [[row]] = await pool.query('SELECT token_version FROM users WHERE id = ?', [id]);
+  const [[fam]] = await pool.query('SELECT family_id FROM refresh_tokens WHERE user_id = ? AND revoked_at IS NULL ORDER BY id DESC LIMIT 1', [id]);
+  if (!fam) throw new Error(`Kullanıcı ${id} için açık oturum yok; önce npm test çalıştırın.`);
+  toks[id] = generateToken({ userId: id, tv: Number(row.token_version), fid: fam.family_id });
+}
+const tok = (id) => toks[String(id)];
 const s = http.createServer(app); await new Promise(r => s.listen(0, '127.0.0.1', r));
 const b = `http://127.0.0.1:${s.address().port}/api/v1`;
 let bad = 0;

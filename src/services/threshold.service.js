@@ -207,7 +207,9 @@ export class ThresholdService {
       'SELECT * FROM fall_thresholds WHERE user_id = ? AND activity_code = ? LIMIT 1',
       [userId, activityCode]
     );
-    return formatFallThreshold(rows[0], { withVersion: true });
+    // config_version kullanıcı başına tek sayaçtır (§6.5); satırdaki değer son PUT anının sürümüdür.
+    const configVersion = await this.getConfigVersion(userId);
+    return formatFallThreshold({ ...rows[0], config_version: configVersion }, { withVersion: true });
   }
 
   static async putFallThreshold(userId, activityCode, body) {

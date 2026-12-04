@@ -5,7 +5,7 @@ import { AppError } from '../middlewares/error.middleware.js';
 import { ERROR_CODES,HTTP_STATUS,MAX_UINT32 } from '../constants/index.js';
 import { isIdString,toBool,toIsoUtc,toStringId } from '../utils/apiResponse.js';
 import { lockUserRow } from './assignment.helpers.js';
-const fail = message => new AppError(message,HTTP_STATUS.UNPROCESSABLE_ENTITY,ERROR_CODES.VALIDATION_ERROR);
+import { fieldError } from '../utils/validation.js';
 const ascii=/^[\x21-\x7E]+$/;
 export const formatPushToken=row=>({id:toStringId(row.id),user_id:toStringId(row.user_id),provider:row.provider,platform:row.platform,installation_id:row.installation_id,
   token_version:Number(row.token_version),is_active:toBool(row.is_active),created_at:toIsoUtc(row.created_at),updated_at:toIsoUtc(row.updated_at),last_registered_at:toIsoUtc(row.last_registered_at),last_used_at:toIsoUtc(row.last_used_at),revoked_at:toIsoUtc(row.revoked_at),invalidated_at:toIsoUtc(row.invalidated_at),last_error_code:row.last_error_code??null});
@@ -15,10 +15,10 @@ export class PushTokenService {
     const platform=typeof body.platform==='string'?body.platform.trim().toLowerCase():'';
     const installation=typeof body.installation_id==='string'?body.installation_id.trim():'';
     const token=typeof body.token==='string'?body.token.trim():'';
-    if(!provider || provider.length>32 || !ascii.test(provider))throw fail('provider 1-32 boşluksuz ASCII karakter olmalıdır.');
-    if(!['android','ios'].includes(platform))throw fail('platform android veya ios olmalıdır.');
-    if(!installation || installation.length>64 || !ascii.test(installation))throw fail('installation_id 1-64 boşluksuz ASCII karakter olmalıdır.');
-    if(!token || Buffer.byteLength(token)>4096 || !ascii.test(token))throw fail('token 1-4096 bayt boşluksuz ASCII metin olmalıdır.');
+    if(!provider || provider.length>32 || !ascii.test(provider))throw fieldError('provider','provider 1-32 boşluksuz ASCII karakter olmalıdır.');
+    if(!['android','ios'].includes(platform))throw fieldError('platform','platform android veya ios olmalıdır.');
+    if(!installation || installation.length>64 || !ascii.test(installation))throw fieldError('installation_id','installation_id 1-64 boşluksuz ASCII karakter olmalıdır.');
+    if(!token || Buffer.byteLength(token)>4096 || !ascii.test(token))throw fieldError('token','token 1-4096 bayt boşluksuz ASCII metin olmalıdır.');
     const hash=crypto.createHash('sha256').update(token).digest('hex');
     return withTransaction(async conn=>{
       const user=await lockUserRow(conn,userId);

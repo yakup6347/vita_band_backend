@@ -10,7 +10,7 @@ import { AppError } from '../middlewares/error.middleware.js';
 import { ERROR_CODES, HTTP_STATUS, MAX_PROFILES_PER_USER } from '../constants/index.js';
 import { isIdString, toIsoUtc, toStringId } from '../utils/apiResponse.js';
 import { detectImageType } from '../utils/imageType.js';
-import { FieldErrors } from '../utils/validation.js';
+import { FieldErrors, charLength, hasLoneSurrogate } from '../utils/validation.js';
 import { lockUserRow, unassignDevice } from './assignment.helpers.js';
 
 export const PHOTO_DIR = path.join(env.UPLOAD_DIR, 'profile-photos');
@@ -34,9 +34,10 @@ export const formatProfile = (row) => ({
 
 const notFound = () => new AppError('Profil bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
 
+
 const readName = (errors, body, field) => {
   const v = body?.[field];
-  if (typeof v !== 'string' || !v.trim() || v.trim().length > 100) {
+  if (typeof v !== 'string' || !v.trim() || charLength(v.trim()) > 100 || hasLoneSurrogate(v)) {
     errors.add(field, '1-100 karakterlik metin olmalıdır.');
     return undefined;
   }
@@ -51,7 +52,7 @@ const readDescription = (errors, body, { required }) => {
   }
   const v = body.description;
   if (v === null) return null;
-  if (typeof v !== 'string' || v.trim().length > 500) {
+  if (typeof v !== 'string' || charLength(v.trim()) > 500 || hasLoneSurrogate(v)) {
     errors.add('description', 'null veya en fazla 500 karakterlik metin olmalıdır.');
     return undefined;
   }

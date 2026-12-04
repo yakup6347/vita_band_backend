@@ -1,7 +1,7 @@
 # ÜLGEN Backend — Geliştirme durumu
 
-> **Son güncelleme:** 2026-12-03
-> **Kod:** v1.14.0 · **Şema:** `schema.sql` + `003`–`013` (27 tablo) · **Testler:** 27/27 · **Sözleşme kontrolü:** 26/26
+> **Son güncelleme:** 2026-12-04
+> **Kod:** v1.15.0 · **Şema:** `schema.sql` + `003`–`014` (27 tablo) · **Testler:** 28/28 · **Sözleşme kontrolü:** 26/26 · **QA uç paketleri:** 629/629
 >
 > Planlanan 12 adımın backend kısmı tamam. Açık kalan iki iş var: push sağlayıcısının seçimi ve gerçek Android/iOS testleri (Adım 10), ayrıca §2'deki diğer maddeler.
 
@@ -28,6 +28,7 @@ Bu dosya projenin durumunu, kararları, açık işleri ve sürüm geçmişini tu
 | 10 | Push bildirimleri | 1.12 | 011 | ⚠️ Backend tamam; sağlayıcı ve gerçek cihaz testleri bekliyor |
 | 11 | Bileklik bağlantı durumu (BLE / aktarım ayrımı) | 1.13 | 012 | ✅ |
 | 12 | Hesap silme, uygulama sürümü, destek talepleri | 1.14 | 013 | ✅ |
+| 13 | QA turu (alt ajanlarla uç sözleşme testleri) ve düzeltmeler | 1.15 | 014 | ⚠️ Kod tamam; 014 gerçek `ulgen`/`ulgen_test`'e `setup_local.sh` ile uygulanmalı |
 
 Her adımın kapanışında:
 - yeni migration önce izole bir MySQL'de, sonra `setup_local.sh` ile gerçek `ulgen` ve `ulgen_test` veritabanlarına uygulandı (önce yedek alınarak);
@@ -59,7 +60,9 @@ Her adımın kapanışında:
    - beklenmedik BLE kesintisi için push;
    - takipçinin bağlantı geçmişini görmesi;
    - giriş yapamayan kullanıcı için kimliksiz destek talebi.
-9. **Güvenlik notu:** MySQL root/sudo şifresi sohbette paylaşıldı; değiştirilmesi önerildi. Şifre hiçbir dosyaya yazılmadı.
+9. **Migration 014'ü uygulama:** `bash database/setup_local.sh` (root şifresi gerekir; yedek alır). Uygulanana kadar kod çalışır, yalnızca `last_seen_at` saniyeye yuvarlanır ve `sample_id` aksan duyarsız kalır.
+10. **Performans (QA L5/L7, kısmen çözüldü):** 300 bin ölçümlü bileklikte "son ölçüm", "son geçerli değerler" ve özet 0,5–3,4 sn'den birkaç ms'ye indi (sabit profil/bileklik kimliğiyle indeks ters taraması, `measurement.service.js` `newestRow`). Açık kalan: geçmiş listesinde `COUNT(*)` toplamı ve çok bileklikli kullanıcı kapsamı (ilk sayfa ~560 ms, profil kapsamı ~200 ms). Çözüm seçenekleri: `measurements.user_id` + `(user_id, measured_at)` indeksi (migration) veya toplamı yaklaşık/önbellekli vermek. QA L5/L7 bu yüzden kırmızıdır.
+11. **Güvenlik notu:** MySQL root/sudo şifresi sohbette paylaşıldı; değiştirilmesi önerildi. Şifre hiçbir dosyaya yazılmadı.
 
 ## 3. Push: Android/iOS kontrol listesi
 
@@ -197,10 +200,40 @@ Kaynaklar: [Android bildirim kanalları](https://developer.android.com/develop/u
 - `GET /app/version` ve `checkAppVersion` ara katmanı: minimum sürümün altında 426 `APP_UPDATE_REQUIRED` döner.
 - Destek talebi hata kodu ve uygulama sürümü taşır; sürüm `X-App-Version` başlığından da alınabilir.
 
+**v1.15 QA turu (Adım 13)**
+- 6 Sonnet alt ajanı uçları endpoint.md'ye karşı alan alan test etti (`tests/qa/endpoints/`, 629 vaka). Her paket kendi izole veritabanında çalışır: `bash tests/qa/reset-db.sh qa_ep_<alan>_test` ve `QA_DB=qa_ep_<alan>_test node tests/qa/endpoints/<dosya>.test.mjs`.
+- Kod düzeltmeleri:
+  - Tüm 422'ler `details[].field` taşır (`fieldError` yardımcısı): acil kişi, push token, olay `action`/`measurement_sample_id`, erişim daveti.
+  - Giriş eksik alan: 400 → 422 + details.
+  - Acil kişi `phone_number` E.164 doğrulanır.
+  - Ölçüm geçmişi: taşan sayfa 400 (önce 500), tarih filtresi `parseQueryDate` (30 Şubat ve saat dilimsiz tarih-saat 400).
+  - Profilsiz hesapta `GET /me/fall-thresholds/:code` güncel tek sayacı döndürür.
+  - Profil adı/açıklaması, kayıt `full_name` ve acil kişi adı Unicode kod noktası sayar; eşleşmemiş surrogate 422.
+  - `/status` ve `/heartbeat` dizi gövdeyi 400 ile reddeder; `event_id` kırpılmaz.
+  - `GET /me/device-config/:code` mesajı sözleşmeyle eşitlendi.
+- Önceki QA turunun (rate limit nedeniyle doğrulanmadan kalan) paketleri çalıştırıldı; bulunan ek sorunlar:
+  - **Kritik — kimliksiz DoS:** Eşleşmemiş surrogate içeren şifre bcryptjs içinde V8'i çökertiyordu (`POST /auth/login` tek istekle süreci düşürüyordu). `utils/password.js` artık bcrypt'e yalnızca düzgün metin verir.
+  - **Güvenlik:**
+    - Canlı ortamda `JWT_SECRET` yoksa koddaki sabit sır kullanılıyordu; artık başlatma durur.
+    - `exp`, `tv` veya `fid` içermeyen ya da yalnız `sub` taşıyan token kabul ediliyordu; artık 401.
+    - 72 bayttan uzun şifre bcrypt kesmesiyle eşleşiyordu; artık 401.
+    - `users.email` ve `device_transfers.to_email` aksan duyarsızdı (`josé@` ile `jose@` hesabına giriş); 014 ile `as_ci`.
+  - Deadlock: `withTransaction` `ER_LOCK_DEADLOCK`'ta işlemi en fazla 5 kez yeniden dener (eşzamanlı kayıt/profil/eşik 409'ları). Kayıtta kök neden de giderildi: yeni kullanıcı için `auth_tokens` boş aralık `UPDATE`'i (gap lock) atlanır.
+  - Okuma performansı: son ölçüm/son geçerli değer/özet sorguları kullanıcının tüm ölçümlerini sıralamak yerine bileklik veya profil indeksini ters tarar (300 bin satırda 3,4 sn → birkaç ms).
+  - Erişim iptali koşullu güncellemeyle yapılır: sahip ve izleyici aynı anda iptal ederse biri 200, diğeri 409 alır (önce ikisi de 200).
+  - Acil kişi: `priority` ve `phone_number` tür zorlaması kaldırıldı (`"2"`, `true`, `[2]` 422); numara değişince `phone_verified_at` sıfırlanır (önce CHECK ihlali 422 veriyordu).
+  - `event_key` kırpılmaz (boşluklu anahtar 422); yalnız tarihli `end_date` günün tamamını kapsar; ölçüm geçmişinde boş tarih parametresi 400.
+  - Biçimsiz refresh token 422 yerine 401 (bilinmeyen token gibi).
+  - Fotoğraf: türün en küçük başlığından kısa (kesik) dosya 422. Dosya sonu bilinçli olarak denetlenmez (bazı telefon JPEG'leri EOI sonrasına veri yazar).
+  - Tüm `/api/v1` yanıtları varsayılan `private, no-store` (gövde ayrıştırma hataları dahil).
+- Migration 014: `devices.last_seen_at` `DATETIME(3)`; `measurements.sample_id`, `users.email`, `device_transfers.to_email` `utf8mb4_0900_as_ci`.
+- Doküman: şifre sınırı 72 bayt; genel sayfalama kuralı (sınıra çekme, taşan sayfa 400); §1 `/profiles` yetki satırı §14 ile uyumlu; başkasının kişi/token/bildirim kaydı 403; `platform` büyük/küçük harf duyarsız, `+build` 1–9 rakam.
+
 ## 7. Sürüm geçmişi (API)
 
 | Sürüm | Değişiklik |
 |---|---|
+| 1.15 | QA düzeltmeleri: surrogate şifre çökmesi (DoS) kapatıldı; JWT claim'leri zorunlu, canlıda `JWT_SECRET` zorunlu; >72 bayt şifre 401; e-posta aksan duyarlı (014); deadlock yeniden deneme; 422 yanıtlarında her zaman `details`; giriş eksik alan 422; `phone_number` E.164; ölçüm geçmişinde tarih/sayfa doğrulaması; `last_seen_at` milisaniye, `sample_id` aksan duyarlı (014); karakter sayımı kod noktası; dizi gövde 400 |
 | 1.14 | `DELETE /users/me` ve kişisel veri politikası; `GET /app/version` ve `X-App-*` sürüm kontrolü (426); `POST/GET /support/tickets`; yeni hata kodları `APP_UPDATE_REQUIRED` (426) ve `TOO_MANY_REQUESTS` (429) |
 | 1.13 | `POST/GET /me/devices/:id/status`, `GET /me/devices/:id/connection-events`; cihaz nesnelerine `connection` eklendi; heartbeat `last_status_at` alanını tazeler |
 | 1.12 | Push kategorileri, `GET/PUT /me/notification-preferences`, teslim ve deneme takibi, Android/iOS payload sözleşmesi |

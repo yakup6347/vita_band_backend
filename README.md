@@ -1,4 +1,4 @@
-# ÜLGEN — Akıllı Sağlık Bilekliği Backend API (v1.14)
+# ÜLGEN — Akıllı Sağlık Bilekliği Backend API (v1.15)
 
 ÜLGEN akıllı sağlık bilekliği projesinin backend'i: Node.js (saf JavaScript, ES Modules) + Express + MySQL (`mysql2/promise`).
 
@@ -13,7 +13,7 @@ ESP32'de Wi-Fi yoktur. Bütün istekleri oturum açmış kullanıcının telefon
 | Dosya | İçerik |
 |---|---|
 | [endpoint.md](endpoint.md) | **API sözleşmesi**: tüm uçlar, alanlar, örnekler, hata kodları. Tek doğruluk kaynağı |
-| [database/README.md](database/README.md) | Veritabanı: kurulum, migration listesi (001–013), veri kuralları |
+| [database/README.md](database/README.md) | Veritabanı: kurulum, migration listesi (001–014), veri kuralları |
 | [GELISTIRME_DURUMU.md](GELISTIRME_DURUMU.md) | Durum: adımlar, açık işler, kararlar, push kontrol listesi, sürüm geçmişi |
 | [AGENTS.md](AGENTS.md) | Ajan ve geliştirici kuralları (güvenlik, test, değişiklik akışı) |
 
@@ -38,11 +38,18 @@ Testler bağlandıkları veritabanındaki **tüm kayıtları siler**. Adında `t
 TEST_UPLOAD_DIR=$(mktemp -d)
 export DB_NAME=ulgen_test NODE_ENV=test ENABLE_EVENT_WORKER=false ENABLE_PHOTO_CLEANUP=false \
        ENABLE_PUSH_WORKER=false ENABLE_ACCOUNT_PURGE=false UPLOAD_DIR="$TEST_UPLOAD_DIR"
-npm test                          # entegrasyon testleri (27 grup)
+npm test                          # entegrasyon testleri (28 grup)
 node tests/contract.check.mjs     # endpoint.md GET örnekleri ↔ canlı yanıt (testlerden sonra; 26 uç)
 ```
 
 Migration doğrulama betikleri: `tests/*-migration.check.mjs` (ayrıntı: database/README.md §1).
+
+**Uç sözleşme testleri (QA):** `tests/qa/` izole bir MySQL'de (varsayılan port 3307) çalışır; gerçek sunucuya (3306) bağlanmayı reddeder. Her paket kendi `qa_<alan>_test` veritabanını kurar:
+
+```bash
+bash tests/qa/reset-db.sh qa_ep_auth_test
+QA_DB=qa_ep_auth_test node tests/qa/endpoints/auth.test.mjs   # auth, devices, measurements, thresholds, events, profiles
+```
 
 ## Ortam değişkenleri
 

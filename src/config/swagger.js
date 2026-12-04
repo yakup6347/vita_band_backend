@@ -1,4 +1,4 @@
-// OpenAPI 3.0 tanımı. Ayrıntılı alan kuralları ve örnekler için endpoint.md (v1.14) esas alınır.
+// OpenAPI 3.0 tanımı. Ayrıntılı alan kuralları ve örnekler için endpoint.md (v1.15) esas alınır.
 import { ACTIVITY_CODES } from '../constants/index.js';
 
 const bearer = [{ bearerAuth: [] }];
@@ -42,7 +42,7 @@ const measurementItemExample = {
 const ENDPOINTS = [
   ['get', '/health', 'Sistem', 'Servis sağlık kontrolü', { auth: false }],
   ['post', '/auth/register', 'Kimlik', 'Kullanıcı kaydı (role: monitored | follower)', { auth: false, status: 201, body: { full_name: 'Meryem Kılınç', email: 'meryem@example.com', password: 'StrongPassword123', role: 'monitored' } }],
-  ['post', '/auth/login', 'Kimlik', 'Giriş: erişim + refresh token, rol bilgisi', { auth: false, body: { email: 'meryem@example.com', password: 'StrongPassword123' } }],
+  ['post', '/auth/login', 'Kimlik', 'Giriş: erişim + refresh token, rol bilgisi (eksik alan 422 + details)', { auth: false, body: { email: 'meryem@example.com', password: 'StrongPassword123' } }],
   ['post', '/auth/refresh', 'Kimlik', 'Oturumu yenile (refresh token rotasyonu)', { auth: false, body: { refresh_token: 'REFRESH_TOKEN' } }],
   ['post', '/auth/logout', 'Kimlik', 'Oturumu (veya tüm oturumları) sonlandır', { auth: false, body: { refresh_token: 'REFRESH_TOKEN', all_sessions: false } }],
   ['post', '/auth/verify-email', 'Kimlik', 'E-posta doğrulama kodunu onayla', { auth: false, body: { token: 'EPOSTADAKI_KOD' } }],
@@ -107,7 +107,7 @@ const ENDPOINTS = [
   ['put', '/me/events/{id}', 'Olay', 'Olayı iptal et / çöz', { params: [pathParam('id', 'Olay kimliği')], body: { action: 'cancel', resolution_reason: 'Kullanıcı güvende olduğunu onayladı.' } }],
 
   ['get', '/me/contacts', 'Acil kişi', 'Acil kişileri listele'],
-  ['post', '/me/contacts', 'Acil kişi', 'Acil kişi ekle', { status: 201, body: { linked_user_id: null, full_name: 'Ahmet Yılmaz', phone_number: '+905551112233', priority: 1 } }],
+  ['post', '/me/contacts', 'Acil kişi', 'Acil kişi ekle (phone_number E.164, ör. +905551112233)', { status: 201, body: { linked_user_id: null, full_name: 'Ahmet Yılmaz', phone_number: '+905551112233', priority: 1 } }],
   ['delete', '/me/contacts/{contactId}', 'Acil kişi', 'Acil kişiyi pasifleştir', { params: [pathParam('contactId', 'Kişi kimliği')] }],
 
   ['post', '/me/access', 'Erişim izni', 'Yakına erişim daveti gönder', { status: 201, body: { viewer_id: '2', profile_id: '12' } }],
@@ -222,12 +222,12 @@ export const swaggerSpec = {
   openapi: '3.0.3',
   info: {
     title: 'ÜLGEN IoT Akıllı Sağlık Bilekliği Backend API',
-    version: '1.14.0',
+    version: '1.15.0',
     description:
       'ESP32 → BLE → Flutter → Node.js API → MySQL. Tüm istekler kullanıcı JWT\'si ile yapılır; ' +
       'yazma işlemleri yalnızca role=monitored ve veri sahibi için; profil okumaları kabul edilmiş profil izniyle de yapılabilir. ' +
       'Yakın erişimi /profiles/{profileId} veya izinli profillerin birleşimi /users/{id} altındadır. ' +
-      'Erişim token\'ı süresi dolunca /auth/refresh kullanılır. Alan kuralları: endpoint.md v1.14.',
+      'Erişim token\'ı süresi dolunca /auth/refresh kullanılır. Alan kuralları: endpoint.md v1.15.',
   },
   servers: [{ url: '/', description: 'Bu sunucu' }],
   components: {

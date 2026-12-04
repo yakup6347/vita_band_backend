@@ -1,5 +1,5 @@
 # ÜLGEN API SÖZLEŞMESİ
-**Versiyon:** 1.14
+**Versiyon:** 1.15
 **Backend:** Node.js – Express, saf JavaScript (ES Modules), mysql2
 **Mobil uygulama:** Flutter
 **Bileklik:** ESP32-WROOM-32 (MPU6050, MAX30102, analog GSR) – yalnızca BLE
@@ -63,6 +63,11 @@ Test ve canlı ortamda yalnızca HTTPS kullanılır. HTTP yalnızca yerel geliş
 - `created_at`, `updated_at` ve bölüm 13'teki sunucu zamanları backend tarafından yönetilir.
 - Şifre hash'leri ve push token değerleri API cevaplarında bulunmaz.
 - Eşiklerdeki ivme birimi her yerde **m/s²**'dir (API, veritabanı, ESP32 ayar protokolü).
+- Metin uzunlukları aksi belirtilmedikçe Unicode karakter (kod noktası) olarak sayılır; bir emoji 1 karakterdir. Eşleşmemiş UTF-16 surrogate içeren metin 422 alır.
+- `POST`/`PUT` gövdesi bir JSON nesnesi olmalıdır; dizi veya ilkel değer 400, bozuk JSON 400, 100 KB üstü gövde 413 döner.
+- Alan doğrulama hataları her zaman 422 `VALIDATION_ERROR` döner ve `error.details` en az bir `{ "field", "reason" }` öğesi içerir (12).
+- **Tarih filtreleri (tüm liste uçları):** `start_date`, `end_date` YYYY-MM-DD veya saat dilimli ISO 8601 olur. Yalnız tarih verilen `end_date` o günün tamamını kapsar (UTC 23:59:59.999'a kadar). Boş, saat dilimsiz tarih-saat veya geçersiz takvim tarihi 400 döner.
+- **Sayfalama (tüm liste uçları):** `page` 1 veya üstü tamsayı, varsayılan 1. `limit` 1–100 tamsayı, varsayılan 20. Sayı olmayan veya 1'den küçük değer varsayılana döner, 100'den büyük `limit` 100'e indirilir; bu durumlar hata vermez. Sonuç boşsa `total_pages` 0'dır. Taşan sayfa (ör. `page=99999999999999999999`) 400 döner.
 
 **Kimlik doğrulama**
 
@@ -75,13 +80,17 @@ Content-Type: application/json
 
 Erişim token'ı 1 saat geçerlidir. Süresi dolunca (401) uygulama `POST /auth/refresh` ile yeni token alır (3.8).
 
+Token yalnızca sunucunun ürettiği biçimde kabul edilir: HS256 imza, `exp`, `userId`, `tv` (token sürümü) ve açık bir oturum ailesine ait `fid` zorunludur. Eksik veya farklı türde claim içeren token 401 alır. Canlı ortamda (`NODE_ENV=production`) `JWT_SECRET` en az 32 karakter tanımlı değilse sunucu başlamaz.
+
+Tüm `/api/v1` yanıtları varsayılan olarak `Cache-Control: private, no-store` taşır (gövde ayrıştırma hataları dahil); yalnızca `GET /app/version` kısa süre önbelleklenebilir.
+
 **Yetki modeli**
 
 | Yol | Kim erişir | İzin |
 |---|---|---|
 | `/me`, `/me/access`, `/me/push-tokens`, `/me/notifications` | Token'daki kullanıcı (her rol) | Kendi hesabı |
 | Diğer `/me/...` | Token'daki kullanıcı, `role = monitored` | Kendi verisi üzerinde okuma/yazma. `follower` için 403 (3.13) |
-| `/profiles/...` | Token'daki kullanıcı, `role = monitored` | Yalnızca kendi, silinmemiş profilleri. Başkasının veya silinmiş profil için 404. `follower` için 403 |
+| `/profiles/...` | Token'daki kullanıcı | Okuma (liste, detay, fotoğraf, ölçüm, olay, eşik): profil sahibi veya kabul edilmiş profil izni olan kullanıcı (her rol). Yazma, silme, eşleştirme ve senkronizasyon: yalnızca sahibi (`role = monitored`); `follower` için 403. Başkasının, izinsiz veya silinmiş profil için 404 (14) |
 | `/devices/{device_id}/transfer` | Token'daki kullanıcı, `role = monitored` | Taşıma ve devir başlatma/iptal: bilekliğin sahibi. Devri kabul: yalnızca devirde belirtilen e-postaya sahip hesap + geçerli kod (15.4) |
 | `/measurements/batch` | Token'daki kullanıcı, `role = monitored` | `profile_id` ve `device_id` kullanıcıya ait, aktif olmalı ve bileklik o an bu profile atanmış olmalı (aksi hâlde 404 / 409). `follower` için 403 |
 | `/me/devices/:deviceId/...` | Token'daki kullanıcı | Cihaz `user_id`'si token'daki kullanıcıya ait ve cihaz aktif olmalı; aksi hâlde 404 |
@@ -200,8 +209,8 @@ Request:
 | Alan | Kural |
 |---|---|
 | `full_name` | 1–150 karakter |
-| `email` | Geçerli e-posta, en fazla 254 karakter; küçük harfe çevrilir; benzersiz (aksi hâlde 409) |
-| `password` | 6–72 karakter |
+| `email` | Geçerli e-posta, en fazla 254 karakter; küçük harfe çevrilir; benzersiz (aksi hâlde 409). Karşılaştırma aksan duyarlıdır: `josé@…` ile `jose@…` farklı hesaplardır (migration 014) |
+| `password` | En az 6 karakter, UTF-8 olarak en fazla 72 bayt (bcrypt sınırı). ASCII karakterler 1, `ş`, `ğ`, `ı` gibi harfler 2 bayttır; bu yüzden yalnızca Türkçe harflerden oluşan şifre en fazla 36 karakter olabilir. Aşılırsa 422 |
 | `role` | Opsiyonel, varsayılan `monitored`. `monitored` veya `follower`; başka değer 422. Kayıttan sonra değiştirilemez |
 
 Response – HTTP 201:
@@ -226,7 +235,7 @@ Response – HTTP 201:
 }
 ```
 
-- `role = monitored` ise varsayılan fizyolojik eşikler (6.1) ve her aktivite için varsayılan düşme eşikleri (6.3) oluşturulur (`is_enabled = false`). `follower` hesaplarda eşik oluşturulmaz.
+- `role = monitored` ise varsayılan fizyolojik eşikler (6.1, `is_enabled = false`) ve her aktivite için varsayılan düşme eşikleri (6.3) oluşturulur. `follower` hesaplarda eşik oluşturulmaz.
 - Kayıttan sonra doğrulama kodu e-postayla gönderilir (3.10). Kayıt yanıtı oturum açmaz; ardından `POST /auth/login` çağrılır.
 
 ### 3.2. Kullanıcı girişi
@@ -271,7 +280,8 @@ Response:
 
 - `refresh_token` uygulamada güvenli depoda (Android Keystore / iOS Keychain) saklanır; ham değeri sunucuda tutulmaz.
 - Her giriş yeni bir oturum açar; diğer cihazlardaki oturumlar etkilenmez.
-- Hata durumları için 3.13.
+- `email` veya `password` eksik, boş ya da metin değilse 422 `VALIDATION_ERROR` döner; `details` eksik alanları listeler (`[{ "field": "password", "reason": "Zorunlu metin alanı." }]`).
+- Diğer hata durumları için 3.13.
 
 ### 3.3. Kullanıcı bilgilerini getirme
 
@@ -509,8 +519,8 @@ Response: 3.2'deki giriş yanıtıyla aynı yapı (yeni `access_token`, **yeni**
 | Durum | HTTP |
 |---|---|
 | Başarılı | 200 |
-| `refresh_token` eksik | 422 |
-| Bilinmeyen, süresi dolmuş, iptal edilmiş, tekrar kullanılmış ya da şifre sıfırlama öncesine ait token | 401 |
+| `refresh_token` eksik, boş veya metin değil | 422 |
+| Biçimsiz (16 karakterden kısa, 128'den uzun), bilinmeyen, süresi dolmuş, iptal edilmiş, tekrar kullanılmış ya da şifre sıfırlama öncesine ait token | 401 |
 | Hesap pasif | 403 (oturum da kapatılır) |
 
 ### 3.9. Oturumu sonlandırma (logout)
@@ -665,7 +675,7 @@ Response:
   - hesabın verdiği bekleyen ve kabul edilmiş erişim izinleri iptal edilir,
   - acil kişiler pasifleştirilir.
   Sayılar yanıtta döner; kullanıcı gerekirse bunları yeniden ekler.
-- `new_password` 6–72 karakter değilse 422; kod geçersiz, kullanılmış veya süresi dolmuşsa 400; hesap pasifse 403.
+- `new_password` §3.1'deki şifre kuralına (en az 6 karakter, en fazla 72 bayt) uymuyorsa 422; kod geçersiz, kullanılmış veya süresi dolmuşsa 400; hesap pasifse 403.
 
 ### 3.13. Roller ve giriş kuralları
 
@@ -680,7 +690,8 @@ Response:
 
 | Durum | `POST /auth/login` | `POST /auth/refresh` | Bearer token ile istekler |
 |---|---|---|---|
-| E-posta kayıtlı değil veya şifre yanlış | 401 (ikisi ayırt edilmez) | — | — |
+| `email` veya `password` eksik | 422 (`details` alan listesi) | — | — |
+| E-posta kayıtlı değil veya şifre yanlış (72 bayttan uzun şifre dahil) | 401 (ikisi ayırt edilmez) | — | — |
 | Hesap pasif (`is_active = false`), şifre doğru | 403 | 403, oturum kapatılır | 401 |
 | E-posta doğrulanmamış | **İzinli** (`email_verified: false` döner) | İzinli | İzinli |
 | Şifre sıfırlandı veya `all_sessions` ile çıkış yapıldı | Yeni şifreyle izinli | Eski token'lar 401 | Eski erişim token'ları 401 |
@@ -745,7 +756,7 @@ Tüm alanlar opsiyoneldir; gönderilmeyen alan değişmez. Boş gövde (`{}`) ya
 
 | Alan | Kural |
 |---|---|
-| `event_id` | Zorunlu. 1–64 karakter, boşluksuz ASCII. Telefon üretir (UUID önerilir). Cihaz başına tekildir ve tekrar gönderimde aynı kalmalıdır |
+| `event_id` | Zorunlu. 1–64 karakter, boşluksuz ASCII; baş veya sonda boşluk varsa kırpılmaz, 422 döner. Telefon üretir (UUID önerilir). Cihaz başına tekildir ve tekrar gönderimde aynı kalmalıdır |
 | `event_type` | Zorunlu: `connected` veya `disconnected` |
 | `occurred_at` | Zorunlu. BLE geçişinin telefondaki anı (ISO 8601). En fazla 5 dk ileri, en fazla 7 gün geri (§13) |
 | `reason` | `disconnected` için zorunlu, `connected` için `null`/gönderilmez. Değerler aşağıdaki tabloda |
@@ -902,7 +913,7 @@ Response:
 **GET** `/me/devices/:deviceId/connection-events`
 
 Sorgu parametreleri:
-- `page`, `limit`: 1–100, varsayılan 20.
+- `page`, `limit`: §1 sayfalama kuralı (`limit` 1–100, varsayılan 20).
 - `event_type`: `connected` veya `disconnected`.
 - `unexpected`: `true` veya `false`.
 - `start_date`, `end_date`: `occurred_at` aralığı. Biçim §7.3 ile aynıdır; geçersiz veya ters aralık 400 döner.
@@ -1109,7 +1120,7 @@ Request:
 
 | Alan | Tür | Zorunlu | Kural |
 |---|---|---|---|
-| `sample_id` | string | Evet | 1–64 Unicode kod noktası; eşleşmemiş surrogate reddedilir. Telefon üretir (küçük harf UUID v4 önerilir; benzersizlik büyük/küçük harf duyarsızdır). Cihaz başına benzersiz; yeniden gönderimde değişmez |
+| `sample_id` | string | Evet | 1–64 Unicode kod noktası; eşleşmemiş surrogate reddedilir. Telefon üretir (küçük harf UUID v4 önerilir; benzersizlik büyük/küçük harf duyarsız, aksan duyarlıdır: `ABC` = `abc`, `e` ≠ `é`). Cihaz başına benzersiz; yeniden gönderimde değişmez |
 | `measured_at` | ISO 8601 UTC | Evet | Bölüm 13 |
 | `activity_code` | string | Evet | 2.3 tablosundaki kodlardan biri |
 | `config_version` | integer \| null | Evet | Cihaza uygulanmış ayar sürümü (1–4294967295 tamsayı); bilinmiyorsa `null` |
@@ -1241,10 +1252,10 @@ Response:
 
 | Parametre | Zorunlu | Kural |
 |---|---|---|
-| `start_date`, `end_date` | Hayır | ISO 8601 UTC; `measured_at` üzerinde kapsayıcı filtre. `start_date > end_date` ise 400 |
+| `start_date`, `end_date` | Hayır | YYYY-MM-DD veya saat dilimli ISO 8601 (`Z` ya da `+03:00`); `measured_at` üzerinde kapsayıcı filtre. Saat dilimi olmayan tarih-saat, geçersiz takvim tarihi (ör. 30 Şubat) veya `start_date > end_date` 400 |
 | `device_id` | Hayır | Yalnızca o cihaz |
-| `page` | Hayır | Varsayılan 1 |
-| `limit` | Hayır | Varsayılan 20, en fazla 100 |
+| `page` | Hayır | Varsayılan 1; §1 sayfalama kuralı, taşan sayfa 400 |
+| `limit` | Hayır | Varsayılan 20, en fazla 100 (§1) |
 
 Sıralama: `measured_at DESC, id DESC`.
 
@@ -1341,7 +1352,7 @@ Request:
 
 | Alan | Tür | Zorunlu | Veritabanı karşılığı ve kural |
 |---|---|---|---|
-| `sample_id` | string | Evet | 1–64 Unicode kod noktası; eşleşmemiş surrogate reddedilir. Bileklik başına benzersiz (küçük harf UUID v4 önerilir; büyük/küçük harf duyarsızdır, yeniden gönderimde aynı kalır) |
+| `sample_id` | string | Evet | 1–64 Unicode kod noktası; eşleşmemiş surrogate reddedilir. Bileklik başına benzersiz (küçük harf UUID v4 önerilir; büyük/küçük harf duyarsız, aksan duyarlıdır; yeniden gönderimde aynı kalır) |
 | `measured_at` | ISO 8601 UTC | Evet | Bölüm 13 (milisaniye/mikrosaniye dahil 1–9 kesir basamağı kabul edilir; en fazla 5 dk ileri, en fazla 7 gün geri); `received_at` sunucuda yazılır |
 | `heart_rate` | number \| null | Evet | `heart_rate_bpm` (30–250) + `heart_rate_valid` (`null` ise `false`, `-1` kabul edilmez) |
 | `spo2` | number \| null | Evet | `spo2_percent` (0–100) + `spo2_valid` (`null` ise `false`, `-1` kabul edilmez) |
@@ -1646,6 +1657,8 @@ Response:
 }
 ```
 
+`config_version` kullanıcı/profil başına tek sayacın güncel değeridir (6.5); hangi aktivite güncellenmiş olursa olsun GET ve PUT aynı güncel değeri döndürür.
+
 Geçersiz `activity_code` 404 döner.
 
 ### 6.5. Cihaza yazılacak ayarı getirme
@@ -1727,7 +1740,7 @@ Request:
 
 | Alan | Zorunlu | Kural |
 |---|---|---|
-| `event_key` | Evet | Telefonun ürettiği UUID, 1–64 Unicode kod noktası. Cihaz başına benzersiz ve binary karşılaştırılır; `srv-` öneki ayrılmıştır; yeniden gönderimde birebir aynı kalır |
+| `event_key` | Evet | Telefonun ürettiği UUID, 1–64 Unicode kod noktası. Cihaz başına benzersiz ve binary karşılaştırılır; `srv-` öneki ayrılmıştır; yeniden gönderimde birebir aynı kalır. Baş veya sonda boşluk varsa kırpılmaz, 422 döner |
 | `event_type` | Evet | `fall` veya `manual_sos` |
 | `detected_at` | Evet | Telefonun BLE olayını aldığı an; bölüm 13'teki zaman kuralları geçerli |
 | `activity_code` | Evet | 2.3 tablosu |
@@ -2021,8 +2034,10 @@ Request:
 ```
 
 - `linked_user_id` (uygulama kullanıcısı, push alır) veya `phone_number` (SMS alır) alanlarından en az biri zorunludur.
-- `phone_number` E.164 biçimindedir (`+905551112233`).
-- `priority` 1–65535 arası tamsayıdır; 1 en yüksek önceliktir.
+- `phone_number` E.164 biçiminde olmalıdır: `+` ile başlar, ardından ilki 0 olmayan 8–15 rakam gelir (`+905551112233`). Boşluk, tire, başta `0` veya `+` olmadan yazılan numara 422 (`field: phone_number`) alır.
+- Doğrulama hatalarında `details` ilgili alanı (`full_name`, `phone_number`, `linked_user_id`, `priority`) belirtir.
+- `priority` 1–65535 arası JSON tamsayısıdır (`"2"`, `true`, `[2]` 422); 1 en yüksek önceliktir. `phone_number` metin veya `null` olmalıdır.
+- Pasif kişi yeniden eklenince numara değiştiyse `phone_verified_at` sıfırlanır.
 
 Response – HTTP 201: 8.1'deki tek kişi nesnesi.
 
@@ -2044,6 +2059,8 @@ Response:
   }
 }
 ```
+
+- Başka kullanıcıya ait kişi 403, bulunamayan kişi 404 döner.
 
 Acil kişi olmak veri görüntüleme izni vermez. Görüntüleme için bölüm 9 gerekir.
 
@@ -2333,7 +2350,9 @@ Response:
 }
 ```
 
-Çıkış yapılırken uygulama bu ucu çağırır.
+Çıkış yapılırken uygulama bu ucu çağırır. Başka kullanıcıya ait token 403, bulunamayan token 404 döner.
+
+Kayıtta (10.1) doğrulama hatası `details` içinde ilgili alanı (`provider`, `platform`, `installation_id`, `token`) belirtir.
 
 ---
 
@@ -2479,15 +2498,17 @@ Android/iOS mesaj ve gerçek cihaz kontrol listesi: [GELISTIRME_DURUMU.md → Pu
 |---|---|---|
 | 200 | — | İşlem başarılı (tekrar gönderim dahil) |
 | 201 | — | Yeni kayıt oluşturuldu |
-| 400 | `BAD_REQUEST` | Hatalı istek (geçersiz JSON, geçersiz sorgu parametresi) |
+| 400 | `BAD_REQUEST` | Hatalı istek (geçersiz JSON, gövde JSON nesnesi değil, geçersiz tarih filtresi, taşan sayfa, yolda geçersiz kimlik) |
 | 401 | `UNAUTHORIZED` | Token yok, geçersiz veya süresi dolmuş |
 | 403 | `FORBIDDEN` | Erişim izni yok |
-| 404 | `NOT_FOUND` | Kayıt bulunamadı veya kullanıcıya ait değil |
+| 404 | `NOT_FOUND` | Kayıt bulunamadı veya kullanıcıya ait değil. İstisna: acil kişi (8.3), push token (10.2) ve bildirim (11.2) kayıtlarında başkasına ait kayıt 403 döner |
 | 413 | `PAYLOAD_TOO_LARGE` | Yüklenen dosya (14.6) veya JSON gövdesi (100 KB) izin verilen boyutu aşıyor |
-| 409 | `CONFLICT` | Mükerrer kayıt, durum çakışması veya eşzamanlı işlem çakışması (tekrar denenebilir) |
-| 422 | `VALIDATION_ERROR` | Alan doğrulama hatası (`details` alan listesini içerir) |
+| 415 | `BAD_REQUEST` | Desteklenmeyen `Content-Encoding` veya JSON karakter kodlaması (UTF-8 dışı) |
+| 409 | `CONFLICT` | Mükerrer kayıt, durum çakışması veya eşzamanlı işlem çakışması (tekrar denenebilir). Veritabanı kilitlenmesi (deadlock) sunucuda en fazla 5 kez otomatik yeniden denenir; ancak sonra 409 döner |
+| 422 | `VALIDATION_ERROR` | Alan doğrulama hatası. `details` her zaman en az bir `{ field, reason }` öğesi içerir; toplu isteklerde `index` de bulunur |
 | 426 | `APP_UPDATE_REQUIRED` | Uygulama sürümü minimum desteklenen sürümün altında (§17.2); `details` güncel sürüm bilgisini içerir |
 | 429 | `TOO_MANY_REQUESTS` | Sınır aşıldı (ör. 24 saatte 20 destek talebi, §17.3) |
+| 431 | — | İstek satırı veya başlıklar çok büyük (Node HTTP katmanı; gövde JSON zarfı değildir) |
 | 500 | `INTERNAL_SERVER_ERROR` | Sunucu hatası |
 
 ### Örnek doğrulama hatası
@@ -2520,7 +2541,7 @@ Android/iOS mesaj ve gerçek cihaz kontrol listesi: [GELISTIRME_DURUMU.md → Pu
 | `detected_at` | Telefon olaylarında BLE olayının alındığı an; sunucu olaylarında ölçümün `measured_at`'i | Telefon / backend |
 | `deadline_at` | Geri sayımın bitişi = sunucu kabul anı + `countdown_seconds` | Backend |
 | `created_at`, `updated_at` | Kayıt zamanları | Backend / veritabanı |
-| `last_seen_at` | Cihazdan gelen en yeni verinin `measured_at`'i veya heartbeat anı | Backend |
+| `last_seen_at` | Cihazdan gelen en yeni verinin `measured_at`'i veya heartbeat anı; milisaniye hassasiyetinde saklanır (migration 014) | Backend |
 | `occurred_at` (bağlantı olayı) | BLE bağlantısının kurulduğu/kesildiği an (3.14) | Telefon |
 | `ble_state_changed_at`, `last_ble_connected_at`, `last_ble_disconnected_at` | `occurred_at`'e göre en yeni ilgili bağlantı olayının anı | Telefon (backend türetir) |
 | `last_status_at` | Telefonun son durum/heartbeat bildiriminin sunucuya ulaştığı an | Backend |
@@ -2703,7 +2724,7 @@ Response:
 **PUT** `/profiles/{profile_id}/photo` — yükleme veya değiştirme
 
 - `Content-Type: multipart/form-data`, tek dosya, alan adı **`photo`**. Başka alan veya ikinci dosya 422.
-- Yalnızca **JPEG, PNG, WebP**. Tür, dosya adına veya bildirilen MIME türüne değil **dosya içeriğine** bakılarak belirlenir; uymayan dosya 422.
+- Yalnızca **JPEG, PNG, WebP**. Tür, dosya adına veya bildirilen MIME türüne değil **dosya içeriğine** bakılarak belirlenir; uymayan dosya 422. Türün en küçük başlığından kısa dosya (ör. IHDR öbeği eksik 20 baytlık PNG) 422 alır. Tam görüntü çözümlemesi yapılmaz.
 - En fazla **2 MB** (`PROFILE_PHOTO_MAX_BYTES`); aşarsa **413** `PAYLOAD_TOO_LARGE`.
 - Yeni fotoğraf yüklenince eskisi diskten silinir. Response: `data.profile` (yeni `photo_url` ile).
 
@@ -3237,8 +3258,8 @@ Yanıt:
 **GET** `/app/version?platform=android&version=1.2.3+45`
 
 Kimlik doğrulama gerektirmez. Uygulama açılışta (girişten önce) çağırır.
-- `platform` (zorunlu): `android` veya `ios`.
-- `version` (opsiyonel): Uygulamanın sürümü. Biçim `MAJOR.MINOR.PATCH` ve isteğe bağlı `+build` (her parça 0–9999).
+- `platform` (zorunlu): `android` veya `ios`; büyük/küçük harf duyarsızdır (`ANDROID` kabul edilir). Aynı kural `X-App-Platform` başlığı için de geçerlidir.
+- `version` (opsiyonel): Uygulamanın sürümü. Biçim `MAJOR.MINOR.PATCH` (her parça 0–9999) ve isteğe bağlı `+build` (1–9 rakam). Build numarası karşılaştırmada kullanılmaz.
 - Karşılaştırma sayısaldır (`1.10.0 > 1.4.0`). `+build` karşılaştırmada kullanılmaz.
 
 Response:
@@ -3437,7 +3458,7 @@ Response:
 
 ## Ek A. Veritabanı sürümü
 
-Backend v1.14 bu sözleşmeyi uygular. Gereken veritabanı: **v2 şeması (`schema.sql`) + `003` … `013`**.
+Backend v1.15 bu sözleşmeyi uygular. Gereken veritabanı: **v2 şeması (`schema.sql`) + `003` … `014`**.
 - Kurulum ve güncelleme: `bash database/setup_local.sh`. Betik durumu algılar, yedek alır ve eksik migration'ları uygular.
 - Migration listesi, tablo değişiklikleri ve veri kuralları: [database/README.md](database/README.md).
 - Bu sözleşmede yer alan her alan bir migration ile veritabanında bulunur. Migration uygulanmadan hiçbir alan API yanıtına eklenmez.

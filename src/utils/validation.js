@@ -22,6 +22,17 @@ export class FieldErrors {
   }
 }
 
+// Tek alanlı 422 VALIDATION_ERROR; details her zaman alan adını taşır (endpoint.md §12).
+export const fieldError = (field, message) =>
+  new AppError(message, HTTP_STATUS.UNPROCESSABLE_ENTITY, ERROR_CODES.VALIDATION_ERROR, [{ field, reason: message }]);
+
+// Metin uzunluğu Unicode kod noktası olarak (VARCHAR(n) utf8mb4 ile aynı ölçü); eşleşmemiş surrogate geçersiz sayılır.
+export const hasLoneSurrogate = (s) => /[\uD800-\uDFFF]/u.test(s);
+export const charLength = (s) => [...s].length;
+
+// E.164: + ile başlar, ilk rakam 1-9, toplam 8-15 rakam (endpoint.md §8.2).
+export const E164_REGEX = /^\+[1-9]\d{7,14}$/;
+
 const isPlainNumber = (v) => typeof v === 'number' && Number.isFinite(v);
 
 // Zorunlu JSON number; [min, max] kapsayıcı aralık.
@@ -158,6 +169,8 @@ export const parseQueryDate = (query, key) => {
   ) {
     throw invalid();
   }
+  // Yalnız tarih verilen end_date o günün tamamını kapsar (UTC 23:59:59.999; sınırlar dahil).
+  if (key === 'end_date' && m[4] === undefined) return new Date(d.getTime() + 24 * 60 * 60 * 1000 - 1);
   return d;
 };
 

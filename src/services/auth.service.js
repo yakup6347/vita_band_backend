@@ -8,6 +8,7 @@ import { ERROR_CODES, HTTP_STATUS, USER_ROLES } from '../constants/index.js';
 import { env } from '../config/env.js';
 import { toBool, toIsoUtc, toStringId } from '../utils/apiResponse.js';
 import { generateFamilyId, generateOpaqueToken, hashToken } from '../utils/tokens.js';
+import { charLength, hasLoneSurrogate } from '../utils/validation.js';
 import { sendPasswordResetMail, sendVerificationMail } from './mail.service.js';
 import { ensureUserConfig } from './threshold.service.js';
 
@@ -36,8 +37,8 @@ const validationError = (message, field) =>
 const normalizeEmail = (email) => (typeof email === 'string' ? email.trim().toLowerCase() : '');
 
 const assertPassword = (password, field = 'password') => {
-  if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH || Buffer.byteLength(password) > MAX_PASSWORD_LENGTH) {
-    throw validationError(`Şifre ${MIN_PASSWORD_LENGTH}-${MAX_PASSWORD_LENGTH} karakter olmalıdır.`, field);
+  if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH || Buffer.byteLength(password) > MAX_PASSWORD_LENGTH || hasLoneSurrogate(password)) {
+    throw validationError(`Şifre en az ${MIN_PASSWORD_LENGTH} karakter ve UTF-8 olarak en fazla ${MAX_PASSWORD_LENGTH} bayt olmalıdır.`, field);
   }
 };
 
@@ -117,19 +118,23 @@ const isExpired = (value) => new Date(toIsoUtc(value)).getTime() <= Date.now();
 // Tek kullanımlık e-posta kodu oluşturur; aynı amaçlı önceki kullanılmamış kodları geçersiz kılar.
 // Son kod MAIL_RESEND_COOLDOWN_SECONDS içinde üretildiyse null döner (e-posta bombardımanına karşı).
 // Çağıran users satırını kilitlemiş olmalıdır.
-const createAuthToken = async (conn, userId, purpose, ttlMs) => {
-  const [recent] = await conn.execute(
-    `SELECT id FROM auth_tokens
-     WHERE user_id = ? AND purpose = ? AND created_at > UTC_TIMESTAMP(3) - INTERVAL ? SECOND
-     LIMIT 1`,
-    [userId, purpose, env.MAIL_RESEND_COOLDOWN_SECONDS]
-  );
-  if (recent.length > 0) return null;
+// newUser: aynı transaction'da az önce oluşturulan kullanıcı. Önceki kod olamayacağı için tarama/iptal atlanır;
+// boş aralıktaki UPDATE gap lock alıp eşzamanlı kayıtlarda deadlock üretiyordu (QA R12).
+const createAuthToken = async (conn, userId, purpose, ttlMs, { newUser = false } = {}) => {
+  if (!newUser) {
+    const [recent] = await conn.execute(
+      `SELECT id FROM auth_tokens
+       WHERE user_id = ? AND purpose = ? AND created_at > UTC_TIMESTAMP(3) - INTERVAL ? SECOND
+       LIMIT 1`,
+      [userId, purpose, env.MAIL_RESEND_COOLDOWN_SECONDS]
+    );
+    if (recent.length > 0) return null;
 
-  await conn.execute(
-    'UPDATE auth_tokens SET used_at = UTC_TIMESTAMP(3) WHERE user_id = ? AND purpose = ? AND used_at IS NULL',
-    [userId, purpose]
-  );
+    await conn.execute(
+      'UPDATE auth_tokens SET used_at = UTC_TIMESTAMP(3) WHERE user_id = ? AND purpose = ? AND used_at IS NULL',
+      [userId, purpose]
+    );
+  }
   const token = generateOpaqueToken();
   await conn.execute('INSERT INTO auth_tokens (user_id, purpose, token_hash, expires_at) VALUES (?, ?, ?, ?)', [
     userId,
@@ -170,7 +175,7 @@ export class AuthService {
     const cleanEmail = normalizeEmail(email);
     const cleanRole = role === undefined || role === null ? 'monitored' : role;
 
-    if (!cleanName || cleanName.length > 150) {
+    if (!cleanName || charLength(cleanName) > 150 || hasLoneSurrogate(cleanName)) {
       throw validationError('Ad soyad (full_name) zorunludur ve en fazla 150 karakter olabilir.', 'full_name');
     }
     if (!cleanEmail || cleanEmail.length > 254 || !EMAIL_REGEX.test(cleanEmail)) {
@@ -198,7 +203,8 @@ export class AuthService {
         conn,
         result.insertId,
         'email_verification',
-        env.EMAIL_VERIFICATION_TTL_HOURS * 3600 * 1000
+        env.EMAIL_VERIFICATION_TTL_HOURS * 3600 * 1000,
+        { newUser: true }
       );
       const [[row]] = await conn.execute(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`, [result.insertId]);
       return { user: row, verificationToken: token };
@@ -216,8 +222,12 @@ export class AuthService {
    */
   static async login({ email, password } = {}, { userAgent } = {}) {
     const cleanEmail = normalizeEmail(email);
-    if (!cleanEmail || typeof password !== 'string' || !password) {
-      throw new AppError('E-posta ve şifre zorunludur.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
+    // Eksik/yanlış türde alan diğer uçlar gibi 422 + details (endpoint.md §3.2, §12)
+    const missing = [];
+    if (!cleanEmail) missing.push({ field: 'email', reason: 'Zorunlu metin alanı.' });
+    if (typeof password !== 'string' || !password) missing.push({ field: 'password', reason: 'Zorunlu metin alanı.' });
+    if (missing.length) {
+      throw new AppError('E-posta ve şifre zorunludur.', HTTP_STATUS.UNPROCESSABLE_ENTITY, ERROR_CODES.VALIDATION_ERROR, missing);
     }
 
     const [users] = await pool.execute(
@@ -250,9 +260,9 @@ export class AuthService {
   // Refresh token rotasyonu: eski token iptal edilir, aynı oturumda yenisi verilir.
   // İptal edilmiş (rotated) bir token tekrar gelirse token çalınmış sayılır ve oturumun tamamı kapatılır.
   static async refresh({ refresh_token: refreshToken } = {}, { userAgent } = {}) {
-    if (typeof refreshToken !== 'string' || refreshToken.length < 16 || refreshToken.length > 128) {
-      throw refreshTokenRequired();
-    }
+    if (typeof refreshToken !== 'string' || !refreshToken) throw refreshTokenRequired();
+    // Biçimsiz (çok kısa/uzun) token da "bilinmeyen token" sayılır: 401 (endpoint.md §3.8)
+    if (refreshToken.length < 16 || refreshToken.length > 128) throw invalidSession();
     const tokenHash = hashToken(refreshToken);
 
     const outcome = await withTransaction(async (conn) => {

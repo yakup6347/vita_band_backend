@@ -1,4 +1,4 @@
-// ÜLGEN API v1.14 entegrasyon testleri.
+// ÜLGEN API v1.15 entegrasyon testleri.
 // UYARI: Başlangıçta bağlandığı veritabanındaki TÜM kayıtları siler. Yalnızca ayrı bir test veritabanında çalıştırın.
 import assert from 'node:assert/strict';
 import { processQueuedPushNotifications } from '../src/workers/push.worker.js';
@@ -127,7 +127,7 @@ const runTests = async () => {
     await check('Health, Swagger ve 404 formatı', async () => {
       const h = await api('/health');
       assert.equal(h.status, 200);
-      assert.equal(h.json.data.version, '1.14.0');
+      assert.equal(h.json.data.version, '1.15.0');
 
       const origin = baseUrl.replace('/api/v1', '');
       assert.match(await (await fetch(`${origin}/api-docs/`)).text(), /swagger-ui/i);
@@ -2428,6 +2428,87 @@ const runTests = async () => {
         await pool.execute("UPDATE app_versions SET minimum_version = '1.0.0', latest_version = '1.0.0', store_url = NULL, message = NULL");
         clearAppVersionCache();
       }
+    });
+
+    await check('v1.15 QA düzeltmeleri: 422 details, E.164, sayfalama/tarih, ms hassasiyet, aksan, karakter sayımı', async () => {
+      const Q = await register('QA Sahip', 'qa-fix-owner@example.com');
+      const Q2 = await register('QA Diğer', 'qa-fix-other@example.com');
+      const hasField = (r, field) => {
+        assert.equal(r.status, 422, JSON.stringify(r.json));
+        assert.ok(Array.isArray(r.json.error.details) && r.json.error.details.some((d) => d.field === field), JSON.stringify(r.json));
+      };
+
+      // Girişte eksik alan: 422 + details
+      const lg = await api('/auth/login', { method: 'POST', body: { email: 'qa-fix-owner@example.com' } });
+      hasField(lg, 'password');
+      hasField(await api('/auth/login', { method: 'POST', body: {} }), 'email');
+
+      // Profilsiz hesap: düşme eşiği GET güncel tek sayacı döndürür
+      await api('/me/fall-thresholds/slow_walk', { method: 'PUT', token: Q.token, body: { freefall_threshold_mps2: 3, impact_threshold_mps2: 20, still_std_threshold_mps2: 1.4, still_duration_ms: 1000 } });
+      const ver = (await api('/me/thresholds', { token: Q.token })).json.data.config_version;
+      assert.equal((await api('/me/fall-thresholds/rest', { token: Q.token })).json.data.config_version, ver);
+      assert.equal((await api('/me/device-config/rest', { token: Q.token })).json.message, 'Cihaz ayarı hazırlandı.');
+
+      // Karakter sayımı: 100 emoji kabul, 101 red; kayıt adı da kod noktası sayar
+      const emoji100 = '😀'.repeat(100);
+      const pr = await api('/profiles', { method: 'POST', token: Q.token, body: { first_name: emoji100, last_name: 'Test' } });
+      assert.equal(pr.status, 201, JSON.stringify(pr.json));
+      hasField(await api('/profiles', { method: 'POST', token: Q.token, body: { first_name: `${emoji100}😀`, last_name: 'Test' } }), 'first_name');
+      hasField(await api('/profiles', { method: 'POST', token: Q.token, body: { first_name: 'A\uD800', last_name: 'Test' } }), 'first_name');
+      assert.equal((await api('/auth/register', { method: 'POST', body: { full_name: '😀'.repeat(150), email: 'qa-fix-emoji@example.com', password: 'StrongPassword123' } })).status, 201);
+      const profileId = pr.json.data.profile.id;
+
+      const dv = await api('/me/devices', { method: 'POST', token: Q.token, body: { device_code: 'GB-QA-FIX-1', name: 'QA' } });
+      const did = dv.json.data.device.id;
+      assert.equal((await api(`/profiles/${profileId}/devices`, { method: 'POST', token: Q.token, body: { device_id: did } })).status, 201);
+      const sampleItem = (sample_id, measured_at) => ({
+        sample_id, measured_at, activity_code: 'rest', config_version: 1, heart_rate_bpm: 70, heart_rate_valid: true,
+        spo2_percent: 98, spo2_valid: true, gsr_change_pct: 5, gsr_baseline_valid: true, fall_candidate: false, severity_level: 0,
+      });
+
+      // last_seen_at milisaniyeyi korur, ileri yuvarlanmaz
+      const at = new Date(Date.now() - 60_000);
+      at.setUTCMilliseconds(890);
+      const ms = await api(`/me/devices/${did}/measurements`, { method: 'POST', token: Q.token, body: { measurements: [sampleItem('qa-e', at.toISOString())] } });
+      assert.equal(ms.json.data.results[0].status, 'created', JSON.stringify(ms.json));
+      assert.equal((await api('/me/summary', { token: Q.token })).json.data.device.last_seen_at, at.toISOString());
+
+      // sample_id aksan duyarlı, büyük/küçük harf duyarsız
+      const accent = await api(`/me/devices/${did}/measurements`, { method: 'POST', token: Q.token, body: { measurements: [sampleItem('qa-é', new Date(Date.now() - 30_000).toISOString())] } });
+      assert.equal(accent.json.data.results[0].status, 'created', 'e ile é farklı sample_id');
+      const upper = await api(`/me/devices/${did}/measurements`, { method: 'POST', token: Q.token, body: { measurements: [sampleItem('QA-E', at.toISOString())] } });
+      assert.equal(upper.json.data.results[0].status, 'duplicate', 'büyük/küçük harf duyarsız');
+
+      // Ölçüm geçmişi: taşan sayfa ve geçersiz tarihler 400
+      assert.equal((await api('/me/measurements?page=99999999999999999999', { token: Q.token })).status, 400);
+      assert.equal((await api('/me/measurements?start_date=2026-02-30T00:00:00Z', { token: Q.token })).status, 400);
+      assert.equal((await api('/me/measurements?start_date=2026-02-01T00:00:00', { token: Q.token })).status, 400);
+      assert.equal((await api('/me/measurements?start_date=2020-01-01&end_date=2099-01-01', { token: Q.token })).json.data.measurements.length, 2);
+
+      // Cihaz: dizi gövde 400, event_id kırpılmaz
+      assert.equal((await api(`/me/devices/${did}/heartbeat`, { method: 'POST', token: Q.token, body: [] })).status, 400);
+      assert.equal((await api(`/me/devices/${did}/status`, { method: 'POST', token: Q.token, body: [] })).status, 400);
+      const trimmed = await api(`/me/devices/${did}/status`, { method: 'POST', token: Q.token, body: { connection_events: [{ event_id: ' abc ', event_type: 'connected', occurred_at: new Date().toISOString() }] } });
+      hasField(trimmed, 'event_id');
+
+      // Acil kişi: E.164 ve details
+      for (const phone of ['abc', '05551112233', '+90 555 111 22 33', '905551112233', '+0551112233', '+', '++905551112233', '+9055511122334455']) {
+        hasField(await api('/me/contacts', { method: 'POST', token: Q.token, body: { full_name: 'Ali', phone_number: phone } }), 'phone_number');
+      }
+      assert.equal((await api('/me/contacts', { method: 'POST', token: Q.token, body: { full_name: 'Ali', phone_number: '+905551112233' } })).status, 201);
+      hasField(await api('/me/contacts', { method: 'POST', token: Q.token, body: { full_name: '', phone_number: '+905551112234' } }), 'full_name');
+      hasField(await api('/me/contacts', { method: 'POST', token: Q.token, body: { full_name: 'Ali', phone_number: '+905551112235', priority: 0 } }), 'priority');
+      hasField(await api('/me/contacts', { method: 'POST', token: Q.token, body: { full_name: 'Ali', linked_user_id: Q.id } }), 'linked_user_id');
+
+      // Push token, olay ve erişim doğrulamaları details taşır
+      hasField(await api('/me/push-tokens', { method: 'POST', token: Q.token, body: { provider: 'fcm', platform: 'web', installation_id: 'i1', token: 't1' } }), 'platform');
+      hasField(await api('/me/push-tokens', { method: 'POST', token: Q.token, body: { platform: 'android', installation_id: 'i1', token: 't1' } }), 'provider');
+      const ev = await api(`/me/devices/${did}/events`, { method: 'POST', token: Q.token, body: { event_key: 'qa-fix-sos', event_type: 'manual_sos', detected_at: new Date().toISOString(), activity_code: 'rest' } });
+      assert.equal(ev.status, 201, JSON.stringify(ev.json));
+      hasField(await api(`/me/events/${ev.json.data.event.id}`, { method: 'PUT', token: Q.token, body: { action: 'close' } }), 'action');
+      hasField(await api(`/me/devices/${did}/events`, { method: 'POST', token: Q.token, body: { event_key: 'qa-fix-fall', event_type: 'fall', detected_at: new Date().toISOString(), activity_code: 'rest', measurement_sample_id: 'yok' } }), 'measurement_sample_id');
+      hasField(await api('/me/access', { method: 'POST', token: Q.token, body: { viewer_id: Q.id } }), 'viewer_id');
+      hasField(await api('/me/access', { method: 'POST', token: Q.token, body: { viewer_id: Q2.id, profile_ids: [] } }), 'profile_ids');
     });
 
     console.log(`\n🎉 TÜM TESTLER BAŞARIYLA GEÇTİ (${passed}/${passed})`);
