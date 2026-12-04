@@ -58,7 +58,7 @@ Tam liste ve varsayılanlar: [.env.example](.env.example) ve `src/config/env.js`
 | Değişken | Varsayılan | Anlamı |
 |---|---|---|
 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | `127.0.0.1`, `3306`, `ulgen_app`, —, `ulgen` | MySQL bağlantısı |
-| `JWT_SECRET`, `JWT_EXPIRES_IN` | —, `3600` | Erişim token'ı |
+| `JWT_SECRET`, `JWT_EXPIRES_IN` | —, `3600` | Erişim token'ı. `NODE_ENV=production` iken `JWT_SECRET` en az 32 karakter olmalı, yoksa sunucu başlamaz |
 | `UPLOAD_DIR` | `uploads` | Profil fotoğrafları (statik sunulmaz) |
 | `ENABLE_EVENT_WORKER` | `true` | Acil durum geri sayım işçisi |
 | `ENABLE_PUSH_WORKER` | `false` | Push gönderimi (sağlayıcı adaptörü bağlanınca açılır) |
@@ -81,6 +81,7 @@ src/
   utils/                   doğrulama, yanıt biçimi, token, db yardımcıları
 database/                  schema.sql, migrations/, setup_local.sh
 tests/                     api.test.js, contract.check.mjs, migration kontrolleri
+  qa/                      İzole MySQL'de QA paketleri: endpoints/ (uç sözleşmesi), güvenlik, yük, sağlamlık
 ```
 
 ## Uç grupları (özet)

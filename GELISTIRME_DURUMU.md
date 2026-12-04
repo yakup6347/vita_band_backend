@@ -1,9 +1,9 @@
 # ÜLGEN Backend — Geliştirme durumu
 
 > **Son güncelleme:** 2026-12-04
-> **Kod:** v1.15.0 · **Şema:** `schema.sql` + `003`–`014` (27 tablo) · **Testler:** 28/28 · **Sözleşme kontrolü:** 26/26 · **QA uç paketleri:** 629/629
+> **Kod:** v1.15.0 · **Şema:** `schema.sql` + `003`–`014` (27 tablo; 014 gerçek veritabanlarına henüz uygulanmadı) · **Testler:** 28/28 · **Sözleşme kontrolü:** 26/26 · **QA:** uç paketleri 629/629, diğer QA paketleri yük testi L5/L7 (geçmiş listesi performansı) dışında geçiyor
 >
-> Planlanan 12 adımın backend kısmı tamam. Açık kalan iki iş var: push sağlayıcısının seçimi ve gerçek Android/iOS testleri (Adım 10), ayrıca §2'deki diğer maddeler.
+> Planlanan 12 adım ve QA turu (Adım 13) tamam. Öncelikli açık işler: 014'ün `setup_local.sh` ile uygulanması (§2 madde 9), push sağlayıcısı ve gerçek Android/iOS testleri (Adım 10). Diğerleri §2'de.
 
 Bu dosya projenin durumunu, kararları, açık işleri ve sürüm geçmişini tutar. Diğer dokümanlar:
 - [README.md](README.md): kurulum ve komutlar.
@@ -30,7 +30,7 @@ Bu dosya projenin durumunu, kararları, açık işleri ve sürüm geçmişini tu
 | 12 | Hesap silme, uygulama sürümü, destek talepleri | 1.14 | 013 | ✅ |
 | 13 | QA turu (alt ajanlarla uç sözleşme testleri) ve düzeltmeler | 1.15 | 014 | ⚠️ Kod tamam; 014 gerçek `ulgen`/`ulgen_test`'e `setup_local.sh` ile uygulanmalı |
 
-Her adımın kapanışında:
+Her adımın kapanışında (Adım 13 hariç: 014 yalnızca izole MySQL'de denendi, gerçek veritabanlarına uygulanmayı bekliyor):
 - yeni migration önce izole bir MySQL'de, sonra `setup_local.sh` ile gerçek `ulgen` ve `ulgen_test` veritabanlarına uygulandı (önce yedek alınarak);
 - testler yalnızca `ulgen_test` üzerinde çalıştırıldı.
 
@@ -125,6 +125,7 @@ Kaynaklar: [Android bildirim kanalları](https://developer.android.com/develop/u
   ```
 
   Sonra `schema.sql` ve `003…` dosyaları uygulanır, `ulgen_app` kullanıcısı açılır ve testler `DB_PORT=3307 DB_NAME=<ad>_test …` ile çalıştırılır.
+  - QA paketleri (`tests/qa/`) bu örneği bekler: `127.0.0.1:3307`, root soketi `QA_MYSQL_SOCKET` (varsayılan `/tmp/claude-1000/u3307.sock`), uygulama kullanıcısı `ulgen_app` / `QA_DB_PASSWORD` (varsayılan `testpass`, yalnızca bu atılabilir örnek için). `bash tests/qa/reset-db.sh qa_<alan>_test` veritabanını `schema.sql` + `003`–`014` ile kurar; 3306'ya bağlanmayı reddeder.
   - Socket yolu 107 karakteri aşmamalıdır.
   - İş bitince veri dizini silinir.
 - **Cihazlar arası aktarım (2026-12-03):**

@@ -148,6 +148,12 @@ Politika [endpoint.md §3.15](../endpoint.md) içinde. Veritabanı açısından:
   - `darbe > serbest düşüş > 0` ve hareketsizlik std'si `> 0` olmalıdır.
   - Eski `fall_impact_threshold_g` g birimindedir ve yeni alanlarla birbirinin yerine kullanılmaz.
 
+**Metin karşılaştırma (harmanlama)**
+- Tablolar varsayılan `utf8mb4_0900_ai_ci` kullanır (büyük/küçük harf ve aksan duyarsız).
+- Kimlik niteliğindeki sütunlar daha sıkıdır:
+  - `users.email`, `device_transfers.to_email`, `measurements.sample_id`: `utf8mb4_0900_as_ci` (aksan duyarlı, harf duyarsız; 014).
+  - `events.event_key`, `event_ingestions.event_key`: `utf8mb4_0900_bin`; `device_connection_events.client_event_id`: `ascii_bin`.
+
 **Ölçümler**
 - **Geçersiz değer:** `NULL` ve ilgili `*_valid = false` ile saklanır; `-1` kabul edilmez.
 - **`gsr_raw`:** Yalnızca gerçek ham ADC değeri varsa doldurulur. `gsr_change_pct` doluysa `gsr_baseline_valid` ve `gsr_valid` true olmalıdır.
@@ -174,4 +180,5 @@ Politika [endpoint.md §3.15](../endpoint.md) içinde. Veritabanı açısından:
   - v1 yedeği ayrı kopyaya yüklendi; birleşik `002` hatasız çalıştı (55 CHECK, 17 FK).
   - Asıl `ulgen` veritabanında preflight temiz çıktı. Migration sonrası audit'te kayıt sayıları korunmuştu, devre dışı CHECK ve olay ilişki uyumsuzluğu yoktu.
   - Bu doğrulama API, mobil veya cihaz entegrasyonunu kapsamaz.
-- **Backend migration'ları (003–014):** Her biri önce izole bir MySQL örneğinde boş kurulumla (`schema.sql` + migration'lar) ve dolu bir kopyada denendi, sonra `setup_local.sh` ile gerçek `ulgen` ve `ulgen_test` veritabanlarına uygulandı. Adım bazlı sonuçlar [GELISTIRME_DURUMU.md](../GELISTIRME_DURUMU.md) içindedir.
+- **Backend migration'ları (003–013):** Her biri önce izole bir MySQL örneğinde boş kurulumla (`schema.sql` + migration'lar) ve dolu bir kopyada denendi, sonra `setup_local.sh` ile gerçek `ulgen` ve `ulgen_test` veritabanlarına uygulandı. Adım bazlı sonuçlar [GELISTIRME_DURUMU.md](../GELISTIRME_DURUMU.md) içindedir.
+- **014 (4 Aralık 2026):** İzole MySQL 8.0.46'da boş kurulumla ve QA yük testi verisiyle (~320 bin ölçüm) denendi; tüm test paketleri 014 uygulanmış şemada geçti. **Gerçek `ulgen` ve `ulgen_test` veritabanlarına henüz uygulanmadı** (`bash database/setup_local.sh` bekliyor).
