@@ -4,6 +4,7 @@ import { ERROR_CODES, HTTP_STATUS, MAX_PROFILES_PER_USER } from '../constants/in
 import { isIdString, toIsoUtc, toStringId } from '../utils/apiResponse.js';
 
 import { withTransaction } from '../utils/db.js';
+import { fieldError } from '../utils/validation.js';
 import { lockUserRow } from './assignment.helpers.js';
 
 export const formatAccessPermission = (row) => ({
@@ -21,15 +22,15 @@ export const formatAccessPermission = (row) => ({
 export class AccessService {
   static async requestAccess(ownerId, { viewer_id, profile_id, profile_ids } = {}) {
     if (!isIdString(viewer_id) || String(viewer_id) === String(ownerId)) {
-      throw new AppError('Geçerli ve farklı bir viewer_id zorunludur.', HTTP_STATUS.UNPROCESSABLE_ENTITY, ERROR_CODES.VALIDATION_ERROR);
+      throw fieldError('viewer_id', 'Geçerli ve farklı bir viewer_id zorunludur.');
     }
     const batch = profile_ids !== undefined;
     if (batch && (profile_id !== undefined || !Array.isArray(profile_ids) || profile_ids.length < 1 || profile_ids.length > MAX_PROFILES_PER_USER ||
         !profile_ids.every(isIdString) || new Set(profile_ids.map(String)).size !== profile_ids.length)) {
-      throw new AppError('profile_ids 1-5 farklı pozitif profil kimliği içermeli; profile_id ile birlikte gönderilemez.', HTTP_STATUS.UNPROCESSABLE_ENTITY, ERROR_CODES.VALIDATION_ERROR);
+      throw fieldError('profile_ids', 'profile_ids 1-5 farklı pozitif profil kimliği içermeli; profile_id ile birlikte gönderilemez.');
     }
     if (!batch && profile_id !== undefined && !isIdString(profile_id)) {
-      throw new AppError('Geçerli profile_id zorunludur.', HTTP_STATUS.UNPROCESSABLE_ENTITY, ERROR_CODES.VALIDATION_ERROR);
+      throw fieldError('profile_id', 'Geçerli profile_id zorunludur.');
     }
     return withTransaction(async conn => {
       const owner = await lockUserRow(conn, ownerId);
@@ -38,7 +39,7 @@ export class AccessService {
       if (!viewers.length) throw new AppError('Hedef kullanıcı bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
       const [profiles] = await conn.execute('SELECT id FROM profiles WHERE user_id = ? AND deleted_at IS NULL ORDER BY id FOR SHARE', [ownerId]);
       const pid = profile_id === undefined && profiles.length === 1 ? String(profiles[0].id) : profile_id;
-      if (!batch && pid === undefined) throw new AppError('profile_id zorunludur; tek aktif profil varsa otomatik seçilir.', HTTP_STATUS.UNPROCESSABLE_ENTITY, ERROR_CODES.VALIDATION_ERROR);
+      if (!batch && pid === undefined) throw fieldError('profile_id', 'profile_id zorunludur; tek aktif profil varsa otomatik seçilir.');
       const selected = batch ? profile_ids.map(String) : [String(pid)];
       const owned = new Set(profiles.map(p=>String(p.id)));
       if (selected.some(id=>!owned.has(id))) throw new AppError('Profil bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
@@ -94,7 +95,7 @@ export class AccessService {
       throw new AppError('Geçersiz erişim izni kimliği.', HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
     }
     if (!['accept', 'reject'].includes(action)) {
-      throw new AppError("action alanı 'accept' veya 'reject' olmalıdır.", HTTP_STATUS.UNPROCESSABLE_ENTITY, ERROR_CODES.VALIDATION_ERROR);
+      throw fieldError('action', "action alanı 'accept' veya 'reject' olmalıdır.");
     }
     const [initialRows] = await pool.execute('SELECT * FROM access_permissions WHERE id = ?', [accessId]);
     const initial = initialRows[0];
@@ -170,12 +171,16 @@ export class AccessService {
       );
     }
 
-    await pool.execute(
+    // Koşullu güncelleme: eşzamanlı iki iptalde (sahip + izleyici) yalnızca biri başarılı olur, diğeri 409 alır.
+    const [res] = await pool.execute(
       `UPDATE access_permissions
        SET status = 'revoked', revoked_at = UTC_TIMESTAMP(3)
-       WHERE id = ?`,
+       WHERE id = ? AND status <> 'revoked'`,
       [accessId]
     );
+    if (res.affectedRows === 0) {
+      throw new AppError('Bu erişim izni zaten iptal edilmiş.', HTTP_STATUS.CONFLICT, ERROR_CODES.CONFLICT);
+    }
 
     const [updated] = await pool.execute(
       'SELECT * FROM access_permissions WHERE id = ? LIMIT 1',

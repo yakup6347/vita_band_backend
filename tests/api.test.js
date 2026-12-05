@@ -1,4 +1,4 @@
-// ÜLGEN API v1.12 entegrasyon testleri.
+// ÜLGEN API v1.15 entegrasyon testleri.
 // UYARI: Başlangıçta bağlandığı veritabanındaki TÜM kayıtları siler. Yalnızca ayrı bir test veritabanında çalıştırın.
 import assert from 'node:assert/strict';
 import { processQueuedPushNotifications } from '../src/workers/push.worker.js';
@@ -10,6 +10,8 @@ import app from '../src/app.js';
 import pool from '../src/config/db.js';
 import { env } from '../src/config/env.js';
 import { processExpiredPendingEvents } from '../src/workers/event.worker.js';
+import { purgeDeletedAccounts } from '../src/workers/account.purge.js';
+import { clearAppVersionCache } from '../src/services/appVersion.service.js';
 import { clearOutbox, getOutbox } from '../src/services/mail.service.js';
 import { generateToken } from '../src/utils/jwt.js';
 import { PHOTO_DIR } from '../src/services/profile.service.js';
@@ -37,6 +39,7 @@ const cleanDatabase = async () => {
     throw new Error(`Testler yalnızca adında "test" geçen bir veritabanında çalışır (şu an: ${env.DB.database}).`);
   }
   for (const t of [
+    'support_tickets',
     'push_attempts',
     'push_deliveries',
     'notifications',
@@ -55,6 +58,7 @@ const cleanDatabase = async () => {
     'measurements',
     'device_transfers',
     'device_assignments',
+    'device_connection_events',
     'devices',
     'refresh_tokens',
     'auth_tokens',
@@ -123,7 +127,7 @@ const runTests = async () => {
     await check('Health, Swagger ve 404 formatı', async () => {
       const h = await api('/health');
       assert.equal(h.status, 200);
-      assert.equal(h.json.data.version, '1.12.0');
+      assert.equal(h.json.data.version, '1.15.0');
 
       const origin = baseUrl.replace('/api/v1', '');
       assert.match(await (await fetch(`${origin}/api-docs/`)).text(), /swagger-ui/i);
@@ -136,6 +140,12 @@ const runTests = async () => {
       assert.ok(spec.paths['/api/v1/auth/reset-password'].post);
       assert.ok(spec.paths['/api/v1/profiles/{profileId}/photo'].put.requestBody.content['multipart/form-data']);
       assert.ok(spec.paths['/api/v1/devices/{deviceId}/transfer'].put);
+      assert.ok(spec.paths['/api/v1/me/devices/{deviceId}/status'].post);
+      assert.ok(spec.paths['/api/v1/me/devices/{deviceId}/status'].get);
+      assert.ok(spec.paths['/api/v1/me/devices/{deviceId}/connection-events'].get);
+      assert.ok(spec.paths['/api/v1/users/me'].delete);
+      assert.ok(spec.paths['/api/v1/app/version'].get);
+      assert.ok(spec.paths['/api/v1/support/tickets'].post);
       assert.equal(spec.paths['/api/v1/device/measurements'], undefined);
 
       const nf = await api('/device/measurements', { method: 'POST', body: {} });
@@ -2036,6 +2046,469 @@ const runTests = async () => {
       const moved=await reg(U,'PUSH-E-NEW-INSTALL','TEST-TOKEN-E-6');assert.notEqual(moved.id,et.id);
       const [[retired]]=await pool.execute('SELECT is_active,token FROM push_tokens WHERE id=?',[et.id]);assert.equal(retired.is_active,0);assert.equal(retired.token,null);
       assert.ok((await pool.execute('SELECT COUNT(*) c FROM push_attempts'))[0][0].c>0);
+    });
+
+    await check('Bileklik bağlantı durumu: BLE/aktarım ayrımı, kesinti günlüğü, yeniden bağlanma', async () => {
+      const B = await register('Bağlantı Test', 'baglanti@example.com');
+      const O = await register('Bağlantı Başka', 'baglanti-baska@example.com');
+      const F = await register('Bağlantı Takipçi', 'baglanti-takip@example.com', 'follower');
+      const add = await api('/me/devices', { method: 'POST', token: B.token, body: { device_code: 'GB-CONN-0001', name: 'Bağlantı Bileklik', firmware_version: '1.0.0' } });
+      assert.equal(add.status, 201);
+      const d = add.json.data.device.id;
+      assert.deepEqual(add.json.data.device.connection, {
+        ble_status: 'unknown', ble_state_changed_at: null, last_ble_connected_at: null, last_ble_disconnected_at: null,
+        last_disconnect_reason: null, last_disconnect_unexpected: null, transfer_status: 'none', last_data_received_at: null, last_status_at: null,
+      }, 'bilinmeyen BLE durumu uydurulmaz');
+      const status = (body, token = B.token, id = d) => api(`/me/devices/${id}/status`, { method: 'POST', token, body });
+      const getStatus = (token = B.token, id = d) => api(`/me/devices/${id}/status`, { token });
+      const at = (ms) => new Date(t0 - ms).toISOString();
+      const t0 = Date.now();
+      const evCount = async () => Number((await pool.execute('SELECT COUNT(*) c FROM device_connection_events WHERE device_id = ?', [d]))[0][0].c);
+
+      // Bağlantı kuruldu: pil, firmware ve BLE durumu tek istekte; veri aktarımı henüz yok (ayrı alanlar).
+      const c1 = await status({ battery_level: 87, firmware_version: '1.0.1', active_activity_code: 'rest',
+        connection_events: [{ event_id: 'C-1', event_type: 'connected', occurred_at: at(60000) }] });
+      assert.equal(c1.status, 200, JSON.stringify(c1.json));
+      let dev = c1.json.data.device;
+      assert.equal(dev.battery_level, 87);
+      assert.equal(dev.firmware_version, '1.0.1');
+      assert.equal(dev.active_activity_code, 'rest');
+      assert.equal(dev.connection.ble_status, 'connected');
+      assert.equal(dev.connection.last_ble_connected_at, at(60000));
+      assert.equal(dev.connection.ble_state_changed_at, at(60000));
+      assert.equal(dev.connection.transfer_status, 'none', 'BLE bağlı olsa da sunucuya veri gelmedi');
+      assert.ok(dev.connection.last_status_at);
+      assert.equal(c1.json.data.config_up_to_date, false);
+      assert.deepEqual(c1.json.data.connection_events.results, [{ event_id: 'C-1', status: 'saved', connection_event_id: c1.json.data.connection_events.results[0].connection_event_id }]);
+
+      // Başarılı veri aktarımı: ölçüm kaydı sunucu zamanıyla last_data_received_at'i günceller.
+      const s1 = sample();
+      assert.equal((await api(`/me/devices/${d}/measurements`, { method: 'POST', token: B.token, body: { measurements: [s1] } })).status, 200);
+      let st = await getStatus();
+      assert.equal(st.status, 200);
+      assert.equal(st.json.data.device.connection.transfer_status, 'active');
+      const firstReceived = st.json.data.device.connection.last_data_received_at;
+      assert.ok(firstReceived);
+      // Tekrar gönderilen (duplicate) ölçüm de aktarımın çalıştığını gösterir.
+      await pool.execute('UPDATE devices SET last_data_received_at = UTC_TIMESTAMP(3) - INTERVAL 10 MINUTE WHERE id = ?', [d]);
+      assert.equal((await getStatus()).json.data.device.connection.transfer_status, 'idle');
+      assert.equal((await api(`/me/devices/${d}/measurements`, { method: 'POST', token: B.token, body: { measurements: [s1] } })).json.data.duplicate_count, 1);
+      assert.equal((await getStatus()).json.data.device.connection.transfer_status, 'active');
+
+      // Beklenmedik kesinti kaydı; aktarım durumu BLE'den bağımsız kalır.
+      const d1 = { event_id: 'D-1', event_type: 'disconnected', occurred_at: at(30000), reason: 'link_lost', platform_code: 8 };
+      const disc = await status({ connection_events: [d1] });
+      dev = disc.json.data.device;
+      assert.equal(dev.connection.ble_status, 'disconnected');
+      assert.equal(dev.connection.last_disconnect_reason, 'link_lost');
+      assert.equal(dev.connection.last_disconnect_unexpected, true);
+      assert.equal(dev.connection.last_ble_disconnected_at, at(30000));
+      assert.equal(dev.connection.transfer_status, 'active', 'BLE kesintisi sunucu aktarım durumunu değiştirmez');
+
+      // Idempotency: aynı olay tekrar → duplicate; aynı kimlik farklı içerik → conflict (kısmi başarı, 200).
+      assert.equal((await status({ connection_events: [d1] })).json.data.connection_events.duplicate_count, 1);
+      const conf = await status({ connection_events: [{ ...d1, reason: 'bluetooth_off' }, { event_id: 'D-X', event_type: 'disconnected', occurred_at: at(29000), reason: 'user_requested' }] });
+      assert.equal(conf.status, 200);
+      assert.equal(conf.json.data.connection_events.conflict_count, 1);
+      assert.equal(conf.json.data.connection_events.saved_count, 1);
+      assert.equal(conf.json.data.connection_events.results[0].error[0].field, 'event_id');
+      assert.equal(conf.json.data.device.connection.last_disconnect_reason, 'user_requested');
+      assert.equal(conf.json.data.device.connection.last_disconnect_unexpected, false, 'kullanıcı isteğiyle kesinti beklenmedik sayılmaz');
+
+      // Yeniden bağlanma: durum ve pil güncellenir, son kesinti bilgisi korunur.
+      const re = await status({ battery_level: 80, connection_events: [{ event_id: 'C-2', event_type: 'connected', occurred_at: at(10000) }] });
+      dev = re.json.data.device;
+      assert.equal(dev.connection.ble_status, 'connected');
+      assert.equal(dev.connection.last_ble_connected_at, at(10000));
+      assert.equal(dev.connection.last_ble_disconnected_at, at(29000));
+      assert.equal(dev.battery_level, 80);
+      assert.equal(dev.firmware_version, '1.0.1', 'gönderilmeyen alan değişmez');
+
+      // Çevrimdışı tampondan geç gelen eski olay güncel durumu ezmez ama günlüğe yazılır.
+      const late = await status({ connection_events: [{ event_id: 'D-0', event_type: 'disconnected', occurred_at: at(45000), reason: 'app_terminated' }] });
+      assert.equal(late.json.data.connection_events.saved_count, 1);
+      assert.equal(late.json.data.device.connection.ble_status, 'connected');
+      assert.equal(late.json.data.device.connection.last_disconnect_reason, 'user_requested');
+
+      // Geçmiş: yeni → eski, yeniden bağlanmada çevrimdışı süre, özet ve filtreler.
+      const h = await api(`/me/devices/${d}/connection-events`, { token: B.token });
+      assert.equal(h.status, 200);
+      assert.deepEqual(h.json.data.events.map((e) => e.event_id), ['C-2', 'D-X', 'D-1', 'D-0', 'C-1']);
+      assert.equal(h.json.data.events[0].offline_duration_ms, 19000);
+      assert.equal(h.json.data.events[4].offline_duration_ms, null);
+      assert.equal(h.json.data.events[2].platform_code, 8);
+      assert.equal(h.json.data.events[2].is_unexpected, true);
+      assert.deepEqual(h.json.data.summary, { disconnect_count: 3, unexpected_disconnect_count: 2 });
+      assert.equal(h.json.data.pagination.total, 5);
+      const unexpected = await api(`/me/devices/${d}/connection-events?unexpected=true`, { token: B.token });
+      assert.deepEqual(unexpected.json.data.events.map((e) => e.event_id), ['D-1', 'D-0']);
+      const conn = await api(`/me/devices/${d}/connection-events?event_type=connected&limit=1`, { token: B.token });
+      assert.equal(conn.json.data.events.length, 1);
+      assert.equal(conn.json.data.events[0].offline_duration_ms, 19000, 'süre filtreden önce hesaplanır');
+      assert.equal(conn.json.data.pagination.total_pages, 2);
+      const ranged = await api(`/me/devices/${d}/connection-events?start_date=${encodeURIComponent(at(35000))}&end_date=${encodeURIComponent(at(5000))}`, { token: B.token });
+      assert.deepEqual(ranged.json.data.events.map((e) => e.event_id), ['C-2', 'D-X', 'D-1']);
+      for (const q of ['event_type=lost', 'unexpected=1', 'start_date=2026-02-30', `start_date=${encodeURIComponent(at(0))}&end_date=${encodeURIComponent(at(60000))}`]) {
+        assert.equal((await api(`/me/devices/${d}/connection-events?${q}`, { token: B.token })).status, 400, q);
+      }
+
+      // Telefon sessiz kalırsa "connected" bildirimi bayatlar; heartbeat/durum bildirimi tazeler.
+      await pool.execute('UPDATE devices SET last_status_at = UTC_TIMESTAMP(3) - INTERVAL 10 MINUTE, last_data_received_at = UTC_TIMESTAMP(3) - INTERVAL 10 MINUTE WHERE id = ?', [d]);
+      st = await getStatus();
+      assert.equal(st.json.data.device.connection.ble_status, 'stale');
+      assert.equal(st.json.data.device.connection.transfer_status, 'idle');
+      assert.deepEqual(st.json.data.last_24h, { disconnect_count: 3, unexpected_disconnect_count: 2 });
+      const hb = await api(`/me/devices/${d}/heartbeat`, { method: 'POST', token: B.token, body: {} });
+      assert.equal(hb.json.data.connection.ble_status, 'connected', 'eski heartbeat ucu da son bildirim zamanını tazeler');
+      assert.equal(hb.json.data.connection.transfer_status, 'idle');
+      assert.equal((await status({})).status, 200, 'boş gövde: yalnızca canlılık bildirimi');
+
+      // Doğrulama: hatalı istek bütünüyle reddedilir, hiçbir olay yazılmaz.
+      const before = await evCount();
+      const ok = { event_id: 'V-OK', event_type: 'connected', occurred_at: at(1000) };
+      for (const body of [
+        { connection_events: [ok, { event_id: 'V-1', event_type: 'connected', occurred_at: at(1000), reason: 'link_lost' }] },
+        { connection_events: [ok, { event_id: 'V-2', event_type: 'disconnected', occurred_at: at(1000) }] },
+        { connection_events: [ok, { event_id: 'V-3', event_type: 'disconnected', occurred_at: at(1000), reason: 'out_of_range' }] },
+        { connection_events: [ok, { ...ok }] },
+        { connection_events: [ok, { event_id: 'V-4', event_type: 'connected', occurred_at: new Date(t0 - 8 * 86400000).toISOString() }] },
+        { connection_events: [ok, { event_id: 'V-5', event_type: 'connected', occurred_at: new Date(t0 + 10 * 60000).toISOString() }] },
+        { connection_events: [ok, { event_id: 'V-6', event_type: 'disconnected', occurred_at: at(1000), reason: 'link_lost', platform_code: 1.5 }] },
+        { connection_events: [ok, { event_id: 'V 7', event_type: 'connected', occurred_at: at(1000) }] },
+        { connection_events: [ok, { event_id: 'V-8', event_type: 'reconnected', occurred_at: at(1000) }] },
+        { connection_events: [ok, null] },
+        { connection_events: ok },
+        { connection_events: Array.from({ length: 51 }, (_, i) => ({ ...ok, event_id: `V-B-${i}` })) },
+        { connection_events: [ok], battery_level: 101 },
+      ]) {
+        const r = await status(body);
+        assert.equal(r.status, 422, JSON.stringify(body).slice(0, 120));
+        assert.equal(r.json.error.code, 'VALIDATION_ERROR');
+      }
+      assert.equal(await evCount(), before);
+
+      // Yetki: başka hesap 404, takipçi rolü 403, geçersiz kimlik 400.
+      assert.equal((await status({}, O.token)).status, 404);
+      assert.equal((await getStatus(O.token)).status, 404);
+      assert.equal((await api(`/me/devices/${d}/connection-events`, { token: O.token })).status, 404);
+      assert.equal((await status({}, F.token)).status, 403);
+      assert.equal((await getStatus(F.token)).status, 403);
+      assert.equal((await getStatus(B.token, 'abc')).status, 400);
+
+      // Pasif cihaz: yeni durum yazılamaz, geçmiş okunabilir; yeniden ekleyince aynı kayıt geri gelir.
+      assert.equal((await api(`/me/devices/${d}`, { method: 'DELETE', token: B.token })).status, 200);
+      assert.equal((await status({ connection_events: [ok] })).status, 404);
+      assert.equal((await getStatus()).status, 200);
+      assert.equal((await api(`/me/devices/${d}/connection-events`, { token: B.token })).json.data.events.length, 5);
+      const again = await api('/me/devices', { method: 'POST', token: B.token, body: { device_code: 'GB-CONN-0001', name: 'Bağlantı Bileklik' } });
+      assert.equal(again.json.data.device.id, d);
+
+      // Özet ucu bağlantı durumunu da döndürür.
+      const sum = await api('/me/summary', { token: B.token });
+      assert.equal(sum.status, 200);
+      assert.equal(sum.json.data.device.connection.last_disconnect_reason, 'user_requested');
+      const list = await api('/me/devices', { token: B.token });
+      assert.equal(list.json.data.devices[0].connection.last_ble_connected_at, at(10000));
+    });
+
+    await check('Hesap silme, uygulama sürüm kontrolü ve destek talepleri', async () => {
+      const raw = async (path, { method = 'GET', token, body, headers = {} } = {}) => {
+        const h = { ...headers };
+        if (token) h.Authorization = `Bearer ${token}`;
+        if (body !== undefined) h['Content-Type'] = 'application/json';
+        const r = await fetch(`${baseUrl}${path}`, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
+        return { status: r.status, headers: r.headers, json: await r.json() };
+      };
+      const app = (version, platform = 'android') => ({ 'X-App-Platform': platform, 'X-App-Version': version });
+      const S = await register('Destek Kullanıcı', 'destek@example.com');
+      const X = await register('Başka Destek', 'baska-destek@example.com');
+      const XF = await register('Takipçi Destek', 'takipci-destek@example.com', 'follower');
+
+      try {
+        // --- Sürüm sorgusu ---
+        await pool.execute(`UPDATE app_versions SET minimum_version = '1.2.0', latest_version = '1.4.0',
+          store_url = 'https://play.google.com/store/apps/details?id=com.ulgen', message = 'Yeni sürüm hazır' WHERE platform = 'android'`);
+        clearAppVersionCache();
+        let v = await api('/app/version?platform=android&version=1.1.9%2B7');
+        assert.equal(v.status, 200, JSON.stringify(v.json));
+        assert.deepEqual({ ...v.json.data, updated_at: undefined }, {
+          platform: 'android', current_version: '1.1.9+7', minimum_version: '1.2.0', latest_version: '1.4.0',
+          update_required: true, update_available: true, store_url: 'https://play.google.com/store/apps/details?id=com.ulgen',
+          message: 'Yeni sürüm hazır', updated_at: undefined,
+        });
+        v = await api('/app/version?platform=ANDROID&version=1.3.10');
+        assert.equal(v.json.data.update_required, false);
+        assert.equal(v.json.data.update_available, true, '1.3.10 < 1.4.0 (sayısal karşılaştırma)');
+        v = await api('/app/version?platform=android&version=1.10.0');
+        assert.equal(v.json.data.update_available, false, '1.10.0 > 1.4.0 (metin değil sayı)');
+        v = await api('/app/version?platform=ios');
+        assert.equal(v.json.data.current_version, null);
+        assert.equal(v.json.data.update_required, null);
+        assert.equal(v.json.data.minimum_version, '1.0.0');
+        for (const q of ['', '?platform=web', '?platform=android&version=1.2', '?platform=android&version=abc', '?platform=android&version=1.2.3-beta']) {
+          assert.equal((await api(`/app/version${q}`)).status, 400, q);
+        }
+
+        // --- Sürüm kontrolü (X-App-*) ---
+        const old = await raw('/me', { token: S.token, headers: app('1.1.9+40') });
+        assert.equal(old.status, 426);
+        assert.equal(old.json.error.code, 'APP_UPDATE_REQUIRED');
+        assert.equal(old.json.error.details.minimum_version, '1.2.0');
+        assert.equal(old.json.error.details.store_url, 'https://play.google.com/store/apps/details?id=com.ulgen');
+        assert.equal((await raw('/auth/login', { method: 'POST', headers: app('1.0.0'), body: { email: 'destek@example.com', password: 'StrongPassword123' } })).status, 426, 'eski sürüm giriş yapamaz');
+        assert.equal((await raw('/me', { token: S.token, headers: app('1.2.0') })).status, 200);
+        assert.equal((await raw('/me', { token: S.token })).status, 200, 'başlıksız istemci etkilenmez');
+        assert.equal((await raw('/me', { token: S.token, headers: app('0.9.0', 'ios') })).status, 426, 'platform politikası ayrı');
+        assert.equal((await raw('/me', { token: S.token, headers: app('1.0.0', 'ios') })).status, 200);
+        assert.equal((await raw('/me', { token: S.token, headers: app('x') })).status, 400);
+        assert.equal((await raw('/me', { token: S.token, headers: { 'X-App-Version': '1.2.0' } })).status, 400, 'platform başlığı eksik');
+        assert.equal((await raw('/health', { headers: app('1.0.0') })).status, 200);
+        assert.equal((await raw('/app/version?platform=android', { headers: app('1.0.0') })).status, 200);
+
+        // --- Destek talepleri ---
+        const ticket = (body, token = S.token, headers = {}) => raw('/support/tickets', { method: 'POST', token, body, headers });
+        const base = { category: 'bug', subject: 'Bileklik bağlantısı kopuyor', message: 'Yürüyüşte bağlantı sık sık kopuyor.' };
+        const t1 = await ticket({ ...base, error_code: 'BLE_GATT_133' }, S.token, app('1.1.0'));
+        assert.equal(t1.status, 201, 'eski sürüm de destek talebi açabilir');
+        assert.equal(t1.json.data.ticket.app_version, '1.1.0', 'sürüm başlıktan alınır');
+        assert.equal(t1.json.data.ticket.platform, 'android');
+        assert.equal(t1.json.data.ticket.error_code, 'BLE_GATT_133');
+        assert.equal(t1.json.data.ticket.status, 'open');
+        const t2 = await ticket({ ...base, category: 'account', app_version: '1.3.0+12', platform: 'ios', os_version: 'iOS 18.1', device_model: 'iPhone 15', error_code: 'VALIDATION_ERROR' }, S.token, app('1.2.0'));
+        assert.equal(t2.json.data.ticket.app_version, '1.3.0+12', 'gövde başlığa üstün gelir');
+        assert.equal(t2.json.data.ticket.platform, 'ios');
+        assert.equal((await ticket(base)).json.data.ticket.app_version, null);
+        for (const body of [
+          { ...base, category: 'spam' },
+          { ...base, subject: '   ' },
+          { category: 'bug', subject: 'X' },
+          { ...base, message: 'x'.repeat(5001) },
+          { ...base, error_code: 'kötü kod' },
+          { ...base, error_code: 'X'.repeat(65) },
+          { ...base, app_version: '1.2' },
+          { ...base, platform: 'web' },
+          { ...base, os_version: 'x'.repeat(51) },
+        ]) {
+          const r = await ticket(body);
+          assert.equal(r.status, 422, JSON.stringify(body).slice(0, 80));
+        }
+        const list = await raw('/support/tickets', { token: S.token });
+        assert.equal(list.json.data.pagination.total, 3);
+        assert.equal(list.json.data.tickets[2].id, t1.json.data.ticket.id, 'yeni → eski');
+        assert.equal((await raw(`/support/tickets/${t1.json.data.ticket.id}`, { token: S.token })).json.data.ticket.subject, base.subject);
+        assert.equal((await raw(`/support/tickets/${t1.json.data.ticket.id}`, { token: X.token })).status, 404, 'başkasının talebi görünmez');
+        assert.equal((await raw('/support/tickets/abc', { token: S.token })).status, 400);
+        assert.equal((await raw('/support/tickets?status=x', { token: S.token })).status, 400);
+        assert.equal((await raw('/support/tickets', { method: 'POST', body: base })).status, 401);
+        assert.equal((await ticket(base, XF.token)).status, 201, 'takipçi rolü de destek talebi açar');
+        for (let i = 0; i < 17; i += 1) await pool.execute("INSERT INTO support_tickets (user_id, category, subject, message) VALUES (?, 'other', 'x', 'x')", [S.id]);
+        const limited = await ticket(base);
+        assert.equal(limited.status, 429);
+        assert.equal(limited.json.error.code, 'TOO_MANY_REQUESTS');
+
+        // --- Hesap silme: veri hazırlığı ---
+        const D = await register('Silinecek Kişi', 'silinecek@example.com');
+        const V = await register('Silinecek Takipçi', 'silinecek-takip@example.com', 'follower');
+        const pid = (await api('/profiles', { method: 'POST', token: D.token, body: { first_name: 'Ayşe', last_name: 'Demir', description: 'Annem' } })).json.data.profile.id;
+        const did = (await api('/me/devices', { method: 'POST', token: D.token, body: { device_code: 'GB-DEL-0001', name: 'Annemin bilekliği' } })).json.data.device.id;
+        assert.equal((await api(`/profiles/${pid}/devices`, { method: 'POST', token: D.token, body: { device_id: did } })).status, 201);
+        const inv = await api('/me/access', { method: 'POST', token: D.token, body: { viewer_id: V.id, profile_id: pid } });
+        await api(`/me/access/${inv.json.data.id}`, { method: 'PUT', token: V.token, body: { action: 'accept' } });
+        assert.equal((await api(`/profiles/${pid}/measurements/latest`, { token: V.token })).status, 200);
+        for (const u of [D, V]) {
+          assert.equal((await api('/me/push-tokens', { method: 'POST', token: u.token, body: { provider: 'fcm', platform: 'android', installation_id: `DEL-${u.id}`, token: `DEL-TOKEN-${u.id}` } })).status, 201);
+        }
+        await api('/me/contacts', { method: 'POST', token: D.token, body: { full_name: 'Komşu', phone_number: '+905550001122' } });
+        const vContact = await api('/me/contacts', { method: 'POST', token: X.token, body: { linked_user_id: D.id, full_name: 'Silinecek' } });
+        assert.equal(vContact.status, 201);
+        const ms = await api(`/me/devices/${did}/measurements`, { method: 'POST', token: D.token, body: { measurements: [sample(), sample(), sample()] } });
+        assert.equal(ms.json.data.created_count, 3);
+        await api(`/me/devices/${did}/status`, { method: 'POST', token: D.token, body: { connection_events: [{ event_id: 'DEL-C1', event_type: 'connected', occurred_at: iso(-5000) }] } });
+        const sos = await api(`/me/devices/${did}/events`, { method: 'POST', token: D.token, body: { event_key: 'DEL-SOS', event_type: 'manual_sos', detected_at: iso(-1000), activity_code: 'rest' } });
+        assert.equal(sos.json.data.event.status, 'escalated');
+        const [[{ q }]] = await pool.execute("SELECT COUNT(*) q FROM notifications WHERE event_id = ? AND recipient_user_id = ? AND status = 'queued'", [sos.json.data.event.id, V.id]);
+        assert.ok(Number(q) >= 1, 'takipçiye SOS bildirimi kuyrukta');
+        const dt = await ticket({ ...base, error_code: 'E_DEL' }, D.token);
+        // Bu hesaba gönderilmiş, bekleyen bileklik devri
+        const otherDev = (await api('/me/devices', { method: 'POST', token: X.token, body: { device_code: 'GB-DEL-GIFT', name: 'Hediye' } })).json.data.device.id;
+        const gift = await api(`/devices/${otherDev}/transfer`, { method: 'PUT', token: X.token, body: { action: 'initiate', to_email: 'silinecek@example.com', password: 'StrongPassword123' } });
+        assert.equal(gift.status, 201, JSON.stringify(gift.json));
+
+        // --- Doğrulama ---
+        const del = (token, body) => raw('/users/me', { method: 'DELETE', token, body });
+        assert.equal((await del(D.token, {})).status, 422);
+        assert.equal((await del(D.token, { password: 'YanlisSifre123' })).status, 403);
+        assert.equal((await api('/me', { token: D.token })).status, 200, 'hatalı şifre hiçbir şeyi değiştirmez');
+        assert.equal((await raw('/users/me', { method: 'DELETE' })).status, 401);
+
+        // --- Silme ---
+        const gone = await del(D.token, { password: 'StrongPassword123' });
+        assert.equal(gone.status, 200, JSON.stringify(gone.json));
+        assert.equal(gone.json.data.user_id, D.id);
+        assert.ok(gone.json.data.deleted_at);
+        assert.equal(gone.json.data.data_purge_after, gone.json.data.deleted_at, 'varsayılan saklama 0 gün');
+        assert.equal(gone.json.data.revoked_access_count, 1);
+        assert.equal(gone.json.data.deactivated_push_token_count, 1);
+
+        assert.equal((await api('/me', { token: D.token })).status, 401, 'erişim token geçersiz');
+        assert.equal((await api('/auth/refresh', { method: 'POST', body: { refresh_token: D.refresh } })).status, 401);
+        assert.equal((await api('/auth/login', { method: 'POST', body: { email: 'silinecek@example.com', password: 'StrongPassword123' } })).status, 401);
+        assert.equal((await del(D.token, { password: 'StrongPassword123' })).status, 401);
+
+        const [[u]] = await pool.execute('SELECT * FROM users WHERE id = ?', [D.id]);
+        assert.match(u.email, new RegExp(`^deleted-${D.id}-[0-9a-f]{16}@deleted\\.invalid$`));
+        assert.equal(u.full_name, 'Silinmiş kullanıcı');
+        assert.equal(u.password_hash, '!');
+        assert.equal(Number(u.is_active), 0);
+        assert.ok(u.deleted_at);
+        assert.equal(u.data_purged_at, null);
+        const one = async (sql, args) => (await pool.execute(sql, args))[0][0];
+        assert.equal((await one('SELECT status FROM access_permissions WHERE id = ?', [inv.json.data.id])).status, 'revoked');
+        assert.equal((await api(`/profiles/${pid}/measurements/latest`, { token: V.token })).status, 404, 'takipçi erişimi anında biter');
+        assert.equal((await one('SELECT status, resolution_reason FROM events WHERE id = ?', [sos.json.data.event.id])).status, 'cancelled');
+        assert.equal(Number((await one("SELECT COUNT(*) c FROM notifications WHERE event_id = ? AND status IN ('queued','sending')", [sos.json.data.event.id])).c), 0);
+        const tok = await one('SELECT is_active, token, token_hash FROM push_tokens WHERE user_id = ?', [D.id]);
+        assert.deepEqual([Number(tok.is_active), tok.token, tok.token_hash], [0, null, null]);
+        assert.equal(Number((await one('SELECT is_active FROM push_tokens WHERE user_id = ?', [V.id])).is_active), 1, 'takipçinin token’ı etkilenmez');
+        const prof = await one('SELECT first_name, last_name, description, deleted_at FROM profiles WHERE id = ?', [pid]);
+        assert.deepEqual([prof.first_name, prof.last_name, prof.description], ['Silinmiş', 'Profil', null]);
+        assert.ok(prof.deleted_at);
+        const dev = await one('SELECT is_active, retired_at, profile_id, name FROM devices WHERE id = ?', [did]);
+        assert.deepEqual([Number(dev.is_active), dev.profile_id, dev.name], [0, null, 'Silinmiş bileklik']);
+        assert.ok(dev.retired_at);
+        assert.equal((await one('SELECT unassign_reason FROM device_assignments WHERE device_id = ? ORDER BY id DESC LIMIT 1', [did])).unassign_reason, 'account_deleted');
+        assert.equal(Number((await one('SELECT COUNT(*) c FROM refresh_tokens WHERE user_id = ? AND revoked_at IS NULL', [D.id])).c), 0);
+        assert.equal(Number((await one('SELECT is_active FROM contacts WHERE id = ?', [vContact.json.data.contact?.id ?? vContact.json.data.id])).is_active), 0, 'başkasının bu hesaba bağlı kişisi pasif');
+        const giftRow = await one('SELECT status, to_email FROM device_transfers WHERE device_id = ?', [otherDev]);
+        assert.deepEqual([giftRow.status, giftRow.to_email], ['cancelled', u.email]);
+        // Bileklik kodu ve e-posta serbest kalır
+        assert.equal((await api('/me/devices', { method: 'POST', token: X.token, body: { device_code: 'GB-DEL-0001', name: 'Yeni sahip' } })).status, 201);
+        const again = await api('/auth/register', { method: 'POST', body: { full_name: 'Yeni Kayıt', email: 'silinecek@example.com', password: 'StrongPassword123' } });
+        assert.equal(again.status, 201);
+        assert.notEqual(again.json.data.user?.id ?? again.json.data.id, D.id);
+
+        // Takipçi hesabını silerse veri sahibi tarafındaki ilişkiler de kapanır
+        const O2 = await register('Sahip İki', 'sahip-iki@example.com');
+        const p2 = (await api('/profiles', { method: 'POST', token: O2.token, body: { first_name: 'B', last_name: 'C' } })).json.data.profile.id;
+        const inv2 = await api('/me/access', { method: 'POST', token: O2.token, body: { viewer_id: V.id, profile_id: p2 } });
+        await api(`/me/access/${inv2.json.data.id}`, { method: 'PUT', token: V.token, body: { action: 'accept' } });
+        assert.equal((await del(V.token, { password: 'StrongPassword123' })).status, 200);
+        assert.equal((await one('SELECT status FROM access_permissions WHERE id = ?', [inv2.json.data.id])).status, 'revoked');
+        assert.equal(Number((await one("SELECT COUNT(*) c FROM notifications WHERE recipient_user_id = ? AND status IN ('queued','sending')", [V.id])).c), 0);
+
+        // --- Kalıcı temizlik ---
+        const early = await purgeDeletedAccounts({ retentionDays: 1, limit: 50 });
+        assert.equal(early.length, 0, 'saklama süresi dolmadan silinmez');
+        const purged = await purgeDeletedAccounts({ retentionDays: 0, limit: 50, batchSize: 2 });
+        const mine = purged.find((r) => r.user_id === D.id);
+        assert.ok(mine, JSON.stringify(purged));
+        assert.equal(mine.removed.measurements, 3, 'parça parça silindi');
+        assert.equal(mine.removed.events, 1);
+        assert.ok(purged.find((r) => r.user_id === V.id));
+        for (const [sql, args] of [
+          ['SELECT COUNT(*) c FROM measurements WHERE device_id = ?', [did]],
+          ['SELECT COUNT(*) c FROM events WHERE user_id = ?', [D.id]],
+          ['SELECT COUNT(*) c FROM notifications WHERE recipient_user_id IN (?, ?)', [D.id, V.id]],
+          ['SELECT COUNT(*) c FROM device_connection_events WHERE user_id = ?', [D.id]],
+          ['SELECT COUNT(*) c FROM contacts WHERE user_id = ?', [D.id]],
+          ['SELECT COUNT(*) c FROM push_tokens WHERE user_id IN (?, ?)', [D.id, V.id]],
+          ['SELECT COUNT(*) c FROM refresh_tokens WHERE user_id = ?', [D.id]],
+          ['SELECT COUNT(*) c FROM access_permissions WHERE owner_id = ? OR viewer_id = ?', [D.id, D.id]],
+          ['SELECT COUNT(*) c FROM thresholds WHERE user_id = ?', [D.id]],
+          ['SELECT COUNT(*) c FROM profile_thresholds WHERE user_id = ?', [D.id]],
+          ['SELECT COUNT(*) c FROM event_conditions WHERE user_id = ?', [D.id]],
+        ]) {
+          assert.equal(Number((await one(sql, args)).c), 0, sql);
+        }
+        const kept = await one('SELECT subject, message, error_code, content_deleted_at FROM support_tickets WHERE id = ?', [dt.json.data.ticket.id]);
+        assert.deepEqual([kept.subject, kept.message, kept.error_code], ['[silindi]', '[silindi]', 'E_DEL'], 'teknik alanlar istatistik için kalır');
+        assert.ok((await one('SELECT data_purged_at FROM users WHERE id = ?', [D.id])).data_purged_at);
+        assert.equal((await purgeDeletedAccounts({ retentionDays: 0, limit: 50 })).length, 0, 'ikinci çalışma boş');
+      } finally {
+        await pool.execute("UPDATE app_versions SET minimum_version = '1.0.0', latest_version = '1.0.0', store_url = NULL, message = NULL");
+        clearAppVersionCache();
+      }
+    });
+
+    await check('v1.15 QA düzeltmeleri: 422 details, E.164, sayfalama/tarih, ms hassasiyet, aksan, karakter sayımı', async () => {
+      const Q = await register('QA Sahip', 'qa-fix-owner@example.com');
+      const Q2 = await register('QA Diğer', 'qa-fix-other@example.com');
+      const hasField = (r, field) => {
+        assert.equal(r.status, 422, JSON.stringify(r.json));
+        assert.ok(Array.isArray(r.json.error.details) && r.json.error.details.some((d) => d.field === field), JSON.stringify(r.json));
+      };
+
+      // Girişte eksik alan: 422 + details
+      const lg = await api('/auth/login', { method: 'POST', body: { email: 'qa-fix-owner@example.com' } });
+      hasField(lg, 'password');
+      hasField(await api('/auth/login', { method: 'POST', body: {} }), 'email');
+
+      // Profilsiz hesap: düşme eşiği GET güncel tek sayacı döndürür
+      await api('/me/fall-thresholds/slow_walk', { method: 'PUT', token: Q.token, body: { freefall_threshold_mps2: 3, impact_threshold_mps2: 20, still_std_threshold_mps2: 1.4, still_duration_ms: 1000 } });
+      const ver = (await api('/me/thresholds', { token: Q.token })).json.data.config_version;
+      assert.equal((await api('/me/fall-thresholds/rest', { token: Q.token })).json.data.config_version, ver);
+      assert.equal((await api('/me/device-config/rest', { token: Q.token })).json.message, 'Cihaz ayarı hazırlandı.');
+
+      // Karakter sayımı: 100 emoji kabul, 101 red; kayıt adı da kod noktası sayar
+      const emoji100 = '😀'.repeat(100);
+      const pr = await api('/profiles', { method: 'POST', token: Q.token, body: { first_name: emoji100, last_name: 'Test' } });
+      assert.equal(pr.status, 201, JSON.stringify(pr.json));
+      hasField(await api('/profiles', { method: 'POST', token: Q.token, body: { first_name: `${emoji100}😀`, last_name: 'Test' } }), 'first_name');
+      hasField(await api('/profiles', { method: 'POST', token: Q.token, body: { first_name: 'A\uD800', last_name: 'Test' } }), 'first_name');
+      assert.equal((await api('/auth/register', { method: 'POST', body: { full_name: '😀'.repeat(150), email: 'qa-fix-emoji@example.com', password: 'StrongPassword123' } })).status, 201);
+      const profileId = pr.json.data.profile.id;
+
+      const dv = await api('/me/devices', { method: 'POST', token: Q.token, body: { device_code: 'GB-QA-FIX-1', name: 'QA' } });
+      const did = dv.json.data.device.id;
+      assert.equal((await api(`/profiles/${profileId}/devices`, { method: 'POST', token: Q.token, body: { device_id: did } })).status, 201);
+      const sampleItem = (sample_id, measured_at) => ({
+        sample_id, measured_at, activity_code: 'rest', config_version: 1, heart_rate_bpm: 70, heart_rate_valid: true,
+        spo2_percent: 98, spo2_valid: true, gsr_change_pct: 5, gsr_baseline_valid: true, fall_candidate: false, severity_level: 0,
+      });
+
+      // last_seen_at milisaniyeyi korur, ileri yuvarlanmaz
+      const at = new Date(Date.now() - 60_000);
+      at.setUTCMilliseconds(890);
+      const ms = await api(`/me/devices/${did}/measurements`, { method: 'POST', token: Q.token, body: { measurements: [sampleItem('qa-e', at.toISOString())] } });
+      assert.equal(ms.json.data.results[0].status, 'created', JSON.stringify(ms.json));
+      assert.equal((await api('/me/summary', { token: Q.token })).json.data.device.last_seen_at, at.toISOString());
+
+      // sample_id aksan duyarlı, büyük/küçük harf duyarsız
+      const accent = await api(`/me/devices/${did}/measurements`, { method: 'POST', token: Q.token, body: { measurements: [sampleItem('qa-é', new Date(Date.now() - 30_000).toISOString())] } });
+      assert.equal(accent.json.data.results[0].status, 'created', 'e ile é farklı sample_id');
+      const upper = await api(`/me/devices/${did}/measurements`, { method: 'POST', token: Q.token, body: { measurements: [sampleItem('QA-E', at.toISOString())] } });
+      assert.equal(upper.json.data.results[0].status, 'duplicate', 'büyük/küçük harf duyarsız');
+
+      // Ölçüm geçmişi: taşan sayfa ve geçersiz tarihler 400
+      assert.equal((await api('/me/measurements?page=99999999999999999999', { token: Q.token })).status, 400);
+      assert.equal((await api('/me/measurements?start_date=2026-02-30T00:00:00Z', { token: Q.token })).status, 400);
+      assert.equal((await api('/me/measurements?start_date=2026-02-01T00:00:00', { token: Q.token })).status, 400);
+      assert.equal((await api('/me/measurements?start_date=2020-01-01&end_date=2099-01-01', { token: Q.token })).json.data.measurements.length, 2);
+
+      // Cihaz: dizi gövde 400, event_id kırpılmaz
+      assert.equal((await api(`/me/devices/${did}/heartbeat`, { method: 'POST', token: Q.token, body: [] })).status, 400);
+      assert.equal((await api(`/me/devices/${did}/status`, { method: 'POST', token: Q.token, body: [] })).status, 400);
+      const trimmed = await api(`/me/devices/${did}/status`, { method: 'POST', token: Q.token, body: { connection_events: [{ event_id: ' abc ', event_type: 'connected', occurred_at: new Date().toISOString() }] } });
+      hasField(trimmed, 'event_id');
+
+      // Acil kişi: E.164 ve details
+      for (const phone of ['abc', '05551112233', '+90 555 111 22 33', '905551112233', '+0551112233', '+', '++905551112233', '+9055511122334455']) {
+        hasField(await api('/me/contacts', { method: 'POST', token: Q.token, body: { full_name: 'Ali', phone_number: phone } }), 'phone_number');
+      }
+      assert.equal((await api('/me/contacts', { method: 'POST', token: Q.token, body: { full_name: 'Ali', phone_number: '+905551112233' } })).status, 201);
+      hasField(await api('/me/contacts', { method: 'POST', token: Q.token, body: { full_name: '', phone_number: '+905551112234' } }), 'full_name');
+      hasField(await api('/me/contacts', { method: 'POST', token: Q.token, body: { full_name: 'Ali', phone_number: '+905551112235', priority: 0 } }), 'priority');
+      hasField(await api('/me/contacts', { method: 'POST', token: Q.token, body: { full_name: 'Ali', linked_user_id: Q.id } }), 'linked_user_id');
+
+      // Push token, olay ve erişim doğrulamaları details taşır
+      hasField(await api('/me/push-tokens', { method: 'POST', token: Q.token, body: { provider: 'fcm', platform: 'web', installation_id: 'i1', token: 't1' } }), 'platform');
+      hasField(await api('/me/push-tokens', { method: 'POST', token: Q.token, body: { platform: 'android', installation_id: 'i1', token: 't1' } }), 'provider');
+      const ev = await api(`/me/devices/${did}/events`, { method: 'POST', token: Q.token, body: { event_key: 'qa-fix-sos', event_type: 'manual_sos', detected_at: new Date().toISOString(), activity_code: 'rest' } });
+      assert.equal(ev.status, 201, JSON.stringify(ev.json));
+      hasField(await api(`/me/events/${ev.json.data.event.id}`, { method: 'PUT', token: Q.token, body: { action: 'close' } }), 'action');
+      hasField(await api(`/me/devices/${did}/events`, { method: 'POST', token: Q.token, body: { event_key: 'qa-fix-fall', event_type: 'fall', detected_at: new Date().toISOString(), activity_code: 'rest', measurement_sample_id: 'yok' } }), 'measurement_sample_id');
+      hasField(await api('/me/access', { method: 'POST', token: Q.token, body: { viewer_id: Q.id } }), 'viewer_id');
+      hasField(await api('/me/access', { method: 'POST', token: Q.token, body: { viewer_id: Q2.id, profile_ids: [] } }), 'profile_ids');
     });
 
     console.log(`\n🎉 TÜM TESTLER BAŞARIYLA GEÇTİ (${passed}/${passed})`);

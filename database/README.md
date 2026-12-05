@@ -1,68 +1,177 @@
-# ÜLGEN veritabanı v2 — backend teslim paketi
+# ÜLGEN veritabanı
 
-Backend: Node.js / JavaScript. Mobil: Flutter. Kalıcı kayıt: MySQL.
-ESP32 → BLE → Flutter → Node.js API → MySQL. Firebase canlı veri yazımı bu SQL paketinin kapsamında değildir.
+MySQL 8+ (yerelde 8.0.46 ve 9.4 ile doğrulandı). Tüm bağlantılar UTC kullanır (`time_zone = '+00:00'`). Güncel şema: **v2 (`schema.sql`) + migration `003`–`014`, 27 tablo**.
 
-## Hangi dosya kullanılacak?
+Bu dosya veritabanıyla ilgili tek kaynaktır: kurulum, migration listesi, veri kuralları ve doğrulama geçmişi. API alanları için [endpoint.md](../endpoint.md), proje durumu için [GELISTIRME_DURUMU.md](../GELISTIRME_DURUMU.md).
 
-- Boş bir veritabanını kurmak: `schema.sql`. İçinde kayıt, CREATE DATABASE, USE veya DROP TABLE yoktur. Önce boş hedef veritabanını seçin. V1 üzerinde çalıştırmayın.
-- Mevcut, henüz güncellenmemiş v1 veritabanı: `preflight.sql`, ardından `migrations/002_activity_thresholds_and_telemetry.sql`. Schema dosyasını ayrıca yüklemeyin.
-- `sample_data.sql`: yalnızca izole, boş kurulumun örnek verileri. Asıl veritabanına veya mevcut test kayıtlarının üstüne yüklemeyin. Sahte hesaplar/cihaz/token pasiftir; bildirim worker'ları kapalı tutulmalıdır.
-- `queries.sql`: örnek verilere göre salt okunur sorgular.
-- `audit.sql`: seçilen v2 veritabanını okur; örnek kayıt sayıları yalnızca temel örnek veri için geçerlidir.
-- `examples/telemetry_v2_transaction.sql`: yeni alanların örneği; sonunda ROLLBACK yapar. Sayılar deneysel test değerleridir.
-- `activity_codes.json`: BLE ACT ile SQL hareket kodu eşlemesi.
-- `BACKEND_NOTLARI.md`: birimler, alan anlamları ve backend sorumlulukları.
-- `TEST_SONUCLARI.md`: doğrulamanın kapsamı ve sınırları.
+## 1. Dosyalar
 
-## Mevcut v1'i güncelleme
+| Dosya | Ne için |
+|---|---|
+| `schema.sql` | DB ekibinin v2 şeması (kayıt, `CREATE DATABASE`, `DROP` içermez). **Değiştirilmez**; boş kurulumda ilk adımdır |
+| `migrations/001_…` | v1 şeması; yalnızca tarihçe |
+| `migrations/002_…` | v1 → v2 birleşik geçişi (DB ekibi) |
+| `migrations/003_…` – `014_…` | Backend geçişleri (aşağıdaki tablo) |
+| `setup_local.sh` | Kurulum/güncelleme betiği (aşağıda) |
+| `preflight.sql` | v1 → v2 öncesi salt okunur uyumluluk kontrolü |
+| `sample_data.sql` | Yalnızca izole, boş kurulum için örnek veri. Asıl veritabanına yüklenmez; sahte hesaplar pasiftir |
+| `queries.sql`, `audit.sql` | Örnek salt okunur sorgular ve v2 denetim çıktısı (karar üretmez, sayıları gösterir) |
+| `examples/telemetry_v2_transaction.sql` | Yeni telemetri alanları örneği; sonunda ROLLBACK yapar |
+| `activity_codes.json` | BLE ACT kimliği (0–8) ↔ `activity_code` eşlemesi |
+| `tests/static_verification.json` | DB ekibinin statik doğrulama kaydı |
 
-1. Yazma işlemlerini durdurun ve güncel yedek alın. Önce ayrı test kopyasında deneyin.
-2. MySQL'e şema değiştirme yetkili hesapla bağlanın; doğru v1 veritabanını USE ile seçin.
-3. `preflight.sql` çalıştırın. V2 sütunu/tablosu sayıları ve uyumsuzluk sayıları 0 olmalı. İki eski CHECK adı listelenmeli. Etkin eski eşikler varsa bunları otomatik kapatmayın veya yeni sınırları tahmin etmeyin; ekipçe dönüşüm kararı verin.
-4. Birleşik migration dosyasını bir kez çalıştırın. mysql istemcisini batch modunda hata durumunda duran şekilde kullanın; `--force` kullanmayın. SOURCE ile çalıştırılırken de hata görülürse sonraki adımları durdurun ve kısmi sonucu inceleyin.
-5. `audit.sql` ile kontrol edin. Bu dosya kayıt sayıları dahil sonuçları gösterir; kendiliğinden başarılı/başarısız kararı üretmez.
+Migration doğrulama betikleri `tests/` altındadır: `profile-access-migration.check.mjs` (008), `profile-config-migration.check.mjs` (009), `event-lifecycle-migration.check.mjs` (010), `push-migration.check.mjs` (011). Her biri yalnız kendi oluşturduğu geçici veritabanını kullanır ve yönetici bağlantısını `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` değişkenlerinden alır.
 
-DDL otomatik commit yapar. Dosyanın tamamı tek transaction değildir; ROLLBACK bütün migration'ı geri almaz. Hata sonrası dosyanın tamamını yeniden çalıştırmayın. Migration tekrar çalıştırılabilir/idempotent değildir. Geri dönüş için yedek ve planlı geri yükleme gerekir; otomatik geri dönüş dosyası verilmemiştir.
+## 2. Kurulum ve güncelleme
 
-## Değişiklikler
+```bash
+bash database/setup_local.sh
+```
 
-10 tablo. `thresholds`: 18 alan; `fall_thresholds`: 9; `measurements`: 25; `events`: 14.
-Eski kolonlar/veriler korunur; eşikler otomatik kopyalanmaz. Yeni eşiklerde NULL, config_version=1; eski ölçümlerde bilinmeyen activity_code/config_version/ivmeler NULL.
-Kolonlar eklenmiştir ancak bazı veri kuralları sıkılaşmıştır: eski API'nin -1 nabız, geçersiz bayrakla dolu nabız/SpO₂ veya eksik ayarlarla is_enabled=1 yazması reddedilir. Backend eş zamanlı uyarlanmalıdır.
+Betik MySQL root şifresini sorar (`read -s`; şifre hiçbir yere yazılmaz). `.env` içindeki `DB_NAME` ve test veritabanı `<DB_NAME>_test` için şunları yapar:
+1. Durumu algılar: `none`, `empty`, `v1`, `v2`, `v21` (003 uygulanmış).
+2. Değişiklikten önce dolu veritabanının yedeğini alır: `~/ulgen_yedek/<db>_<tarih>.sql`.
+3. Eksik migration'ları uygular. 004 ve sonrası için `schema_migrations` tablosuna bakar; her migration dosyası kendi kaydını ekler.
+4. Uygulama kullanıcısını (`DB_USER`) `.env` şifresiyle eşitler. Yetkiler yalnızca SELECT/INSERT/UPDATE/DELETE'tir.
 
-## Çalışma klasörü
+`ENV_FILE` ve `HOME` ortam değişkenleriyle farklı bir `.env` veya yedek konumu verilebilir.
 
-Bu klasördeki `*_test.sql` adım dosyaları ve `tests/002_final_audit_test.sql` yerel çalışma geçmişidir; sabit yerel test veritabanına yönelir. Teslim ZIP'ine dahil edilmezler. Teslim için birleşik migration ve genel audit dosyası kullanılır.
+Elle uygulama sırası (her dosya **bir kez**):
 
-## Mevcut durum
+| Veritabanı durumu | Uygulanacak dosyalar |
+|---|---|
+| Boş | `schema.sql` → `003` → `004` → … → `014` |
+| v1 | `preflight.sql` (kontrol) → `002` → `003` → … → `014` |
+| v2 (002 uygulanmış) | `003` → … → `014` |
+| 003 veya sonrası | `schema_migrations` tablosunda olmayanlar, sırayla |
 
-V2 şeması 2 Aralık 2026 tarihinde yerel test veritabanından dışarı aktarılmıştır. Adım dosyaları test edildikten sonra birleşik migration ayrı v1 kopyasına uygulanmıştır. Ardından asıl `ulgen` veritabanında preflight kontrolleri geçmiş ve migration uygulanmıştır. Kullanıcının paylaştığı tam son audit: 10 tablo, 55 CHECK, 17 FK; devre dışı CHECK ve olay ilişki uyumsuzlukları 0; önceki kayıt sayıları korunmuş. Bu veritabanlarında migration tekrar çalıştırılmamalıdır. Node.js API/Flutter/ESP32/Firebase uçtan uca entegrasyonu ve schema.sql + sample_data.sql ile ayrı boş kurulum ayrıca doğrulanmış sayılmaz.
-MySQL 9.4.0 üzerinde çalışılmıştır; başka sürümde çalıştırma bu pakette doğrulanmamıştır. Bağlantı bilgileri/şifreler pakete dahil değildir.
+**Uyarılar**
+- DDL otomatik commit yapar. Migration dosyaları tek transaction değildir ve tekrar çalıştırılamaz.
+- Uygulamadan önce yazma trafiğini durdurun ve yedek alın. Hata olursa dosyayı baştan çalıştırmayın; yedekten dönün.
+- `mysql` istemcisini `--force` ile çalıştırmayın.
+- Yeni migration önce geçici, izole bir MySQL örneğinde denenir, sonra `setup_local.sh` ile gerçek veritabanlarına uygulanır.
 
-## Backend v1.8 için güncel kurulum
+## 3. Migration listesi
 
-Yukarıdaki v2 paketi temel şemadır. Güncel backend için boş veritabanında `schema.sql` ardından `003`–`008` geçişleri gerekir; `001` ve `002` tekrar uygulanmaz. `bash database/setup_local.sh` durumu algılar, mevcut DB'yi yedekler ve eksik geçişleri uygular. Uygulama yazmalarını geçiş sırasında durdurun.
+| No | API sürümü | Özet |
+|---|---|---|
+| 001 | — | v1 şeması (tarihçe) |
+| 002 | — | DB ekibi v2: uyarı/kritik eşikler, `fall_thresholds` (m/s²), telemetri alanları, `manual_sos`, birleşik FK'ler |
+| 003 | 1.2 | `devices.active_activity_code`, `applied_config_version`; `events.activity_code`, `is_test`; `devices.is_active` = "kayıt kullanımda" |
+| 004 | 1.3 | Rol (`monitored`/`follower`), `token_version`, `refresh_tokens`, `auth_tokens`, `schema_migrations` |
+| 005 | 1.4 | `profiles` (yumuşak silme, fotoğraf bilgisi, `UNIQUE(id, user_id)`) |
+| 006 | 1.5 | Bileklik–profil: `devices.profile_id`, `retired_at`, `active_device_code`; `device_assignments`, `device_transfers`; `measurements.profile_id` |
+| 007 | 1.7 | `measurements.fall_detected`, `impact_g`; `movement` artık `NULL` varsayılanlı |
+| 008 | 1.8 | `access_permissions.profile_id` (profil bazlı izin); olaylarda kalıcı `profile_id` |
+| 009 | 1.9 | `profile_thresholds`, `profile_fall_thresholds`, `device_config_sync` (CFG_READY/OK/ERR) |
+| 010 | 1.10 | Olay önemi/açıklaması/koşul tarihleri; `event_conditions`, `event_ingestions` |
+| 011 | 1.12 | Push: bildirim kategorileri ve aşamaları, `notification_preferences`, `push_deliveries`, `push_attempts`, token kuşakları |
+| 012 | 1.13 | BLE bağlantı durumu: `devices` durum sütunları, `device_connection_events` |
+| 013 | 1.14 | Hesap silme (`users.deleted_at`, `data_purged_at`), `app_versions`, `support_tickets` |
+| 014 | 1.15 | `devices.last_seen_at` → `DATETIME(3)`; `measurements.sample_id`, `users.email`, `device_transfers.to_email` harmanlaması `utf8mb4_0900_as_ci` |
 
-`008_profile_access.sql` mevcut izinleri durumları ve zamanlarıyla mevcut silinmemiş profillere aktarır. Kabul edilmiş izinler yeniden onay istemez. Yeni profiller otomatik paylaşılmaz; hiç profili olmayan eski izin `profile_id = NULL` ile tarihçe olarak kalır ve okuma yetkisi sağlamaz. Olayların profili güvenilir bağlı ölçümden doldurulur; bilinmeyen geçmişe profil uydurulmaz.
+### 3.1. v2 temel şeması (`schema.sql`, `002`)
 
-Geçiş kontrolü: ayrı, geçici DB oluşturup temizleyen `node tests/profile-access-migration.check.mjs` (yönetici bağlantısı için `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`; varsayılan port 3308). Gerçek uygulama veritabanında entegrasyon testi çalıştırmayın.
+- **`thresholds`:** uyarı ve kritik alanlar (`hr_*_bpm`, `spo2_*_percent`, `gsr_*_delta_pct`) ve `config_version`.
+  - `is_enabled = 1` için 8 alanın hepsi dolu olmalıdır.
+  - Eski `min/max_*`, `fall_impact_threshold_g`, `stress_threshold` sütunları korunur ama API kullanmaz.
+- **`fall_thresholds`:** `(user_id, activity_code)` anahtarlıdır, birimi m/s²'dir.
+- **`measurements`:** `activity_code`, `config_version`, `gsr_change_pct`, `gsr_baseline_valid`, `fall_candidate`, `severity_level` ve ivme alanları (`accel_*_mps2`).
+  - Geçersiz bayrakla dolu değer ve `heart_rate_bpm <= 0` reddedilir.
+  - `UNIQUE(device_id, sample_id)`.
+- **`events`:** `manual_sos` türü vardır. Birleşik FK'ler iki şeyi garanti eder: olay sahibi cihaz sahibiyle aynıdır, olayın cihazı bağlı ölçümün cihazıyla aynıdır.
 
-## Backend v1.9 — profil eşikleri
+### 3.2. Backend migration'larının önemli kuralları
 
-Güncel gereksinim `schema.sql` + `003`–`009`. `009_profile_thresholds_sync.sql` mevcut eşikleri aktif profillere NULL/sürüm/tarih korunarak kopyalar. Eksik düşme aktivitelerine firmware varsayılanı eklenir. Eski hesap tabloları başlangıç şablonu/geriye uyum için kalır; profil değişikliği diğer profilleri değiştirmez. `device_config_sync` yalnız CFG_OK ile başarı kaydeder; eski heartbeat beyanları geçişte temizlenir.
+- **003:**
+  - `is_active` artık "kayıt kullanımda" anlamındadır. Geçiş, mevcut tüm cihazları `TRUE` yapar.
+  - v1'den gelen kullanıcıların boş v2 eşikleri sessizce doldurulmaz. Bu durumda `device-config` 409 döner; önce eşik PUT edilmelidir.
+- **004:** Ham refresh token ve e-posta kodları saklanmaz; yalnızca SHA-256 hash tutulur.
+- **005:** `photo_url` sütun değildir. Dosyalar `UPLOAD_DIR/profile-photos/` altında rastgele adla saklanır ve statik sunulmaz. Sahipsiz dosyaları saatlik görev siler.
+- **006, sahiplik dönemi modeli:**
+  - `fk_events_device_owner` (`ON UPDATE RESTRICT`) cihaz satırının sahibinin değişmesine izin vermez.
+  - Bu yüzden başka hesaba devirde eski satır `retired_at` ile kapatılır ve yeni sahip için aynı `device_code` ile yeni satır açılır.
+  - `device_code` yalnızca emekli olmayan kayıtlar arasında benzersizdir (`uq_devices_active_code`).
+- **007:** Bilinmeyen değer uydurulmaz. Gönderilmeyen opsiyonel alanlar `NULL` kalır.
+- **008:**
+  - Mevcut izinler durum ve zamanlarıyla mevcut aktif profillere taşınır; kabul edilmiş izin yeniden onay istemez.
+  - Yeni profiller paylaşılmaz.
+  - Profilsiz eski izin `profile_id = NULL` ile tarihçe olarak kalır ve okuma yetkisi vermez.
+  - Olayların profili yalnız güvenilir bağlı ölçümden doldurulur.
+- **009:**
+  - Hesap eşikleri aktif profillere NULL değerler, sürüm ve tarih korunarak kopyalanır. Eksik düşme aktivitelerine firmware varsayılanı eklenir.
+  - `device_config_sync` yalnızca CFG_OK ile başarı kaydeder. Eski heartbeat sürüm beyanları geçişte temizlenir.
+- **010:**
+  - Eski olayların kimlik, durum, deadline, ölçüm bağı ve tarihleri korunur.
+  - Bilinmeyen açıklama ve koşul bitişi `NULL` kalır.
+  - İki olay anahtarı sütunu aynı binary collation'ı kullanır.
+- **011:**
+  - Bildirim türleri dört kategoriye taşınır; eski countdown/emergency aşaması `delivery_stage` olur.
+  - Duplicate kayıtlar silinmez, arşivlenir.
+  - Belirsiz eski `sending` kayıtları tekrar gönderilmez.
+  - Yetkisiz, SMS veya süresi dolmuş kuyruk iptal edilir.
+- **012:**
+  - `last_data_received_at`, mevcut ölçümlerin en yeni `received_at` değerinden doldurulur.
+  - Geçmiş BLE durumu bilinmediği için `NULL` kalır.
+  - `updated_at` değişmez.
+  - `device_connection_events` tablosunda `(device_id, client_event_id)` tekildir ve `is_unexpected` nedenle CHECK üzerinden tutarlıdır.
+- **013:**
+  - CHECK kuralları: `deleted_at` dolu ise hesap pasif olmalıdır; temizlik zamanı silme zamanını gerektirir.
+  - `refresh_tokens.revoke_reason` ve `device_assignments.unassign_reason` listelerine `account_deleted` eklendi.
+  - `app_versions` platform başına (`android`, `ios`) `1.0.0` ile başlar.
+  - `support_tickets` tablosunda kategori, durum, hata kodu ve sürüm biçimi CHECK ile korunur.
+- **014:**
+  - `devices.last_seen_at` milisaniye tutar. Önceden saniyeye yuvarlandığı için `measured_at` değerinin ilerisine geçebiliyordu. Mevcut değerler korunur (kesir `.000`).
+  - `measurements.sample_id` büyük/küçük harfe duyarsız, aksana duyarlı karşılaştırılır (`e` ≠ `é`). Yeni eşitlik eskisinden daha ince olduğu için mevcut satırlarda `uq_measurements_sample` çakışması oluşamaz.
+  - `users.email` ve `device_transfers.to_email` aksana duyarlı olur: `josé@…` ile `jose@…` artık aynı hesap sayılmaz (önceden aksanlı adresle diğer hesaba giriş yapılabiliyordu). Adresler küçük harfle saklandığından büyük/küçük harf davranışı değişmez.
+  - Yalnızca dört `ALTER TABLE ... MODIFY COLUMN`; tablo yeniden yazılır, büyük `measurements` tablosunda kısa süreli kilit beklenir.
 
-Geçiş testi: `node tests/profile-config-migration.check.mjs`; yalnız kendisinin oluşturduğu geçici DB'yi kullanır. Yönetici bağlantısı önceki geçiş testindeki DB_* değişkenlerinden alınır (varsayılan port 3308).
+### 3.3. Kişisel veri ve hesap silme (013)
 
-## Backend v1.10 — olay yaşam döngüsü
+Politika [endpoint.md §3.15](../endpoint.md) içinde. Veritabanı açısından:
+- **Silme anında:** `users` satırı silinmez, anonimleşir (FK çapası olarak kalır). E-posta `deleted-<id>-<rastgele>@deleted.invalid` olur, şifre `'!'` (kullanılamaz) olur.
+- **Temizlikte** (`src/services/account.service.js → purgeUserData`):
+  - Ölçüm, olay, bildirim, token, acil kişi, eşik ve erişim kayıtları kalıcı silinir.
+  - Profil ve bileklik satırları anonim kalır.
+  - `device_assignments` ve `device_transfers` korunur.
+- `ACCOUNT_DATA_RETENTION_DAYS` saklama süresini belirler (varsayılan 0 gün).
+- Yedekten geri yükleme yapılırsa `deleted_at` dolu hesaplar için temizlik yeniden çalıştırılmalıdır.
 
-Güncel gereksinim `schema.sql` + `003`–`010`. `010_event_lifecycle.sql` önem/açıklama/koşul tarihleri, dönem imleci ve kalıcı tekrar anahtarları ekler. Eski olayların durum/deadline/ölçüm bağı ve tarihleri korunur; bilinmeyen koşul bitişi veya açıklama üretilmez. İki olay anahtarı sütunu aynı binary collation kullanır.
+## 4. Veri kuralları
 
-Geçiş testi: `node tests/event-lifecycle-migration.check.mjs`; yalnız kendi oluşturduğu geçici DB'yi kullanır (yönetici DB_* bağlantısı, varsayılan port 3308). Normal kurulum/güncelleme yine yedek alan `bash database/setup_local.sh` ile yapılır.
+**Birimler ve eşikler**
+- **Nabız eşikleri:** `hr_critical_low < hr_warning_low < hr_warning_high < hr_critical_high`, hepsi pozitif.
+- **SpO₂:** 0–100 arası; kritik alt değer uyarı alt değerinden küçüktür.
+- **GSR:** Eşikler baz değere göre değişim yüzdesidir (`0 ≤ uyarı < yüksek`). GSR değişimi bir stres skoru değildir.
+- **Düşme eşikleri:**
+  - İvme alanları m/s², süre ms'dir.
+  - `darbe > serbest düşüş > 0` ve hareketsizlik std'si `> 0` olmalıdır.
+  - Eski `fall_impact_threshold_g` g birimindedir ve yeni alanlarla birbirinin yerine kullanılmaz.
 
+**Ölçümler**
+- **Geçersiz değer:** `NULL` ve ilgili `*_valid = false` ile saklanır; `-1` kabul edilmez.
+- **`gsr_raw`:** Yalnızca gerçek ham ADC değeri varsa doldurulur. `gsr_change_pct` doluysa `gsr_baseline_valid` ve `gsr_valid` true olmalıdır.
+- **`stress_index`:** Tanımlı bir algoritma yoksa `NULL` kalır; yüzde değişimi buraya kopyalanmaz.
+- **`severity_level`:** 0 normal, 1 uyarı adayı, 2 kritik adayı, `NULL` bilinmiyor. SQL seviye hesaplamaz.
+- **`activity_code`:** Kullanıcının seçtiği test modudur, cihazın tanıdığı hareket değildir. `movement` ayrı bir eski alandır.
+- **İvme alanları:** `DECIMAL(10,4)`, m/s² cinsinden. Magnitude otomatik hesaplanmaz.
+- **Tekrar gönderim:** Aynı `sample_id` farklı veriyle gelirse sessizce ezilmez; backend bunu `conflict` ya da `failed` olarak raporlar.
 
-## 011 — Push bildirimleri (v1.12)
+**Ayar sürümü:** `config_version` profil başına tek sayaçtır ve 1'den başlar. Ölçümde sürüm bilinmiyorsa `NULL` kalır. CFG_OK onayı `device_config_sync` tablosunda tutulur. Geçmiş ayar sürümlerinin anlık görüntüsü saklanmaz.
 
-`011_push_notifications.sql`, 010 üzerine uygulanır; toplam 24 tablo olur. Notification türleri dört kategoriye taşınır, eski countdown/emergency aşaması delivery_stage olarak korunur. Bilinmeyen tarihi zamanlar null kalır. Duplicate kayıtlar silinmez; arşivlenir. Eski belirsiz sending kayıtları tekrar gönderilmez. notification_preferences, push_deliveries ve push_attempts eklenir; token kuşağı ve iptal bilgileri tutulur. Kurulum betiği bu geçişi otomatik bulur ve önce yedek alır.
+**JSON ve zaman**
+- **Biçim:** API snake_case kullanır. Kimlikler string döner (BIGINT hassasiyeti korunur); eksik değer `null` olur.
+- **Saklama:** DATETIME saat dilimi taşımaz, değerler UTC olarak yazılır. API ISO 8601 `Z` biçimiyle döndürür.
+- **Zaman kaynakları:**
+  - `measured_at` telefonun BLE alım zamanıdır.
+  - `received_at`, `created_at`, deadline ve benzeri sunucu alanları istemciden kabul edilmez.
 
-Gerçek DB geçişi tamam (24 tablo); izole dönüşüm testi başarılı. Sağlayıcı seçilmediği için worker varsayılan kapalıdır. Migration uygulamak gerçek push bağlantısı kurmaz.
+**Yetki:** FK'ler yetki sağlamaz. Erişim izni, token sahibi ve bildirim alıcısı kontrolleri backend'dedir.
+
+## 5. Doğrulama geçmişi
+
+- **2 Aralık 2026, DB ekibi (MySQL 9.4.0):**
+  - v1 yedeği ayrı kopyaya yüklendi; birleşik `002` hatasız çalıştı (55 CHECK, 17 FK).
+  - Asıl `ulgen` veritabanında preflight temiz çıktı. Migration sonrası audit'te kayıt sayıları korunmuştu, devre dışı CHECK ve olay ilişki uyumsuzluğu yoktu.
+  - Bu doğrulama API, mobil veya cihaz entegrasyonunu kapsamaz.
+- **Backend migration'ları (003–014):** Her biri önce izole bir MySQL örneğinde boş kurulumla (`schema.sql` + migration'lar) ve dolu bir kopyada denendi, sonra `setup_local.sh` ile gerçek `ulgen` ve `ulgen_test` veritabanlarına uygulandı. Adım bazlı sonuçlar [GELISTIRME_DURUMU.md](../GELISTIRME_DURUMU.md) içindedir.

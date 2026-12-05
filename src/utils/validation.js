@@ -22,6 +22,17 @@ export class FieldErrors {
   }
 }
 
+// Tek alanlı 422 VALIDATION_ERROR; details her zaman alan adını taşır (endpoint.md §12).
+export const fieldError = (field, message) =>
+  new AppError(message, HTTP_STATUS.UNPROCESSABLE_ENTITY, ERROR_CODES.VALIDATION_ERROR, [{ field, reason: message }]);
+
+// Metin uzunluğu Unicode kod noktası olarak (VARCHAR(n) utf8mb4 ile aynı ölçü); eşleşmemiş surrogate geçersiz sayılır.
+export const hasLoneSurrogate = (s) => /[\uD800-\uDFFF]/u.test(s);
+export const charLength = (s) => [...s].length;
+
+// E.164: + ile başlar, ilk rakam 1-9, toplam 8-15 rakam (endpoint.md §8.2).
+export const E164_REGEX = /^\+[1-9]\d{7,14}$/;
+
 const isPlainNumber = (v) => typeof v === 'number' && Number.isFinite(v);
 
 // Zorunlu JSON number; [min, max] kapsayıcı aralık.
@@ -131,6 +142,35 @@ export const readClientTimestamp = (errors, body, field, { index, now = Date.now
     errors.add(field, '7 günden eski veri kabul edilmez.', index);
     return undefined;
   }
+  return d;
+};
+
+// Liste filtreleri için sorgu tarihi: YYYY-MM-DD veya saat dilimli ISO 8601; geçersiz takvim/saat 400.
+const QUERY_DATE_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2})))?$/;
+export const parseQueryDate = (query, key) => {
+  const raw = query?.[key];
+  if (raw === undefined) return null;
+  const invalid = () => new AppError(`Geçersiz ${key}.`, HTTP_STATUS.BAD_REQUEST, ERROR_CODES.BAD_REQUEST);
+  if (typeof raw !== 'string' || !raw.trim()) throw invalid();
+  const d = new Date(raw);
+  const m = QUERY_DATE_REGEX.exec(raw);
+  if (!m || !Number.isFinite(d.getTime()) || d.getUTCFullYear() < 1000 || d.getUTCFullYear() > 9999) throw invalid();
+  const cal = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (
+    cal.getUTCFullYear() !== Number(m[1]) ||
+    cal.getUTCMonth() + 1 !== Number(m[2]) ||
+    cal.getUTCDate() !== Number(m[3]) ||
+    Number(m[4] || 0) > 23 ||
+    Number(m[5] || 0) > 59 ||
+    Number(m[6] || 0) > 59 ||
+    Number(m[7] || 0) > 23 ||
+    Number(m[8] || 0) > 59
+  ) {
+    throw invalid();
+  }
+  // Yalnız tarih verilen end_date o günün tamamını kapsar (UTC 23:59:59.999; sınırlar dahil).
+  if (key === 'end_date' && m[4] === undefined) return new Date(d.getTime() + 24 * 60 * 60 * 1000 - 1);
   return d;
 };
 

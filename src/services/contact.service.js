@@ -1,7 +1,8 @@
 import pool from '../config/db.js';
 import { AppError } from '../middlewares/error.middleware.js';
 import { ERROR_CODES, HTTP_STATUS } from '../constants/index.js';
-import { toBool, toIsoUtc, toNum, toStringId } from '../utils/apiResponse.js';
+import { isIdString, toBool, toIsoUtc, toNum, toStringId } from '../utils/apiResponse.js';
+import { E164_REGEX, charLength, fieldError, hasLoneSurrogate } from '../utils/validation.js';
 
 export const formatContact = (row) => ({
   id: toStringId(row.id),
@@ -34,30 +35,18 @@ export class ContactService {
 
   static async addContact(userId, body) {
     const fullName = typeof body.full_name === 'string' ? body.full_name.trim() : '';
-    if (!fullName || fullName.length > 150) {
-      throw new AppError(
-        'Geçerli bir full_name (1-150 karakter) zorunludur.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
+    if (!fullName || charLength(fullName) > 150 || hasLoneSurrogate(fullName)) {
+      throw fieldError('full_name', 'Geçerli bir full_name (1-150 karakter) zorunludur.');
     }
 
     let linkedUserId = null;
     if (body.linked_user_id !== null && body.linked_user_id !== undefined && body.linked_user_id !== '') {
-      if (!/^\d+$/.test(String(body.linked_user_id))) {
-        throw new AppError(
-          'Geçersiz linked_user_id formatı.',
-          HTTP_STATUS.UNPROCESSABLE_ENTITY,
-          ERROR_CODES.VALIDATION_ERROR
-        );
+      if (!isIdString(body.linked_user_id)) {
+        throw fieldError('linked_user_id', 'Geçersiz linked_user_id formatı.');
       }
       linkedUserId = String(body.linked_user_id);
       if (linkedUserId === String(userId)) {
-        throw new AppError(
-          'Kullanıcı kendisini acil durum kişisi olarak ekleyemez.',
-          HTTP_STATUS.UNPROCESSABLE_ENTITY,
-          ERROR_CODES.VALIDATION_ERROR
-        );
+        throw fieldError('linked_user_id', 'Kullanıcı kendisini acil durum kişisi olarak ekleyemez.');
       }
 
       const [targetUsers] = await pool.execute(
@@ -75,39 +64,27 @@ export class ContactService {
 
     let phoneNumber = null;
     if (body.phone_number !== null && body.phone_number !== undefined) {
-      const trimmedPhone = String(body.phone_number).trim();
-      if (!trimmedPhone) {
-        throw new AppError(
-          'phone_number boş metin olamaz; göndermeyecekseniz null veriniz.',
-          HTTP_STATUS.UNPROCESSABLE_ENTITY,
-          ERROR_CODES.VALIDATION_ERROR
-        );
+      if (typeof body.phone_number !== 'string') {
+        throw fieldError('phone_number', 'phone_number metin (E.164) veya null olmalıdır.');
       }
-      if (trimmedPhone.length > 32) {
-        throw new AppError(
-          'phone_number en fazla 32 karakter olabilir.',
-          HTTP_STATUS.UNPROCESSABLE_ENTITY,
-          ERROR_CODES.VALIDATION_ERROR
-        );
+      const trimmedPhone = body.phone_number.trim();
+      if (!trimmedPhone) {
+        throw fieldError('phone_number', 'phone_number boş metin olamaz; göndermeyecekseniz null veriniz.');
+      }
+      if (!E164_REGEX.test(trimmedPhone)) {
+        throw fieldError('phone_number', 'phone_number E.164 biçiminde olmalıdır (ör. +905551112233).');
       }
       phoneNumber = trimmedPhone;
     }
 
     if (linkedUserId === null && phoneNumber === null) {
-      throw new AppError(
-        'linked_user_id veya phone_number alanlarından en az biri zorunludur.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
+      throw fieldError('phone_number', 'linked_user_id veya phone_number alanlarından en az biri zorunludur.');
     }
 
-    const priority = body.priority === undefined || body.priority === null ? 1 : Number(body.priority);
-    if (!Number.isInteger(priority) || priority <= 0 || priority > 65535) {
-      throw new AppError(
-        'priority 1 ile 65535 arasında bir tam sayı olmalıdır.',
-        HTTP_STATUS.UNPROCESSABLE_ENTITY,
-        ERROR_CODES.VALIDATION_ERROR
-      );
+    // JSON number zorunlu: "2", true, [2] gibi dönüştürülebilir değerler kabul edilmez.
+    const priority = body.priority === undefined || body.priority === null ? 1 : body.priority;
+    if (typeof priority !== 'number' || !Number.isInteger(priority) || priority <= 0 || priority > 65535) {
+      throw fieldError('priority', 'priority 1 ile 65535 arasında bir tam sayı olmalıdır.');
     }
 
     // Aynı telefon veya linked_user_id varsa çakışma / yeniden aktifleştirme kontrolü
@@ -125,10 +102,13 @@ export class ContactService {
           );
         }
         await pool.execute(
+          // Numara değişirse eski numaranın doğrulaması yeni numaraya geçmez (CHECK: doğrulama telefon gerektirir).
+          // MySQL atamaları soldan sağa uygular: phone_verified_at eski phone_number ile karşılaştırılır.
           `UPDATE contacts
-           SET full_name = ?, phone_number = ?, priority = ?, is_active = TRUE
+           SET phone_verified_at = IF(phone_number <=> ?, phone_verified_at, NULL),
+               full_name = ?, phone_number = ?, priority = ?, is_active = TRUE
            WHERE id = ?`,
-          [fullName, phoneNumber, priority, existingLinked[0].id]
+          [phoneNumber, fullName, phoneNumber, priority, existingLinked[0].id]
         );
         const [updated] = await pool.execute('SELECT * FROM contacts WHERE id = ? LIMIT 1', [
           existingLinked[0].id,

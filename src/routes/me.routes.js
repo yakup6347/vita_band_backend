@@ -35,6 +35,9 @@ router.get('/devices', DeviceController.getMyDevices);
 router.post('/devices', DeviceController.addDevice);
 router.delete('/devices/:deviceId', DeviceController.deactivate);
 router.post('/devices/:deviceId/heartbeat', loadOwnedDevice(), DeviceController.heartbeat);
+router.post('/devices/:deviceId/status', loadOwnedDevice(), DeviceController.reportStatus);
+router.get('/devices/:deviceId/status', DeviceController.getStatus);
+router.get('/devices/:deviceId/connection-events', DeviceController.listConnectionEvents);
 router.post('/devices/:deviceId/measurements', loadOwnedDevice(), MeasurementController.record);
 router.post('/devices/:deviceId/events', loadOwnedDevice(), EventController.create);
 

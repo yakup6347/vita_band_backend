@@ -42,8 +42,15 @@ export const authenticateUser = async (req, res, next) => {
   }
 
   try {
-    const userId = decoded.userId || decoded.sub;
-    if (!isIdString(userId)) {
+    // Yalnızca sunucunun ürettiği biçim kabul edilir: userId + tamsayı tv + oturum ailesi fid + exp (endpoint.md §1, §3.9).
+    // Sır sızsa bile süresiz veya oturumsuz token üretilip kullanılamaz.
+    const userId = decoded.userId;
+    if (
+      !isIdString(userId) ||
+      typeof decoded.exp !== 'number' ||
+      !Number.isSafeInteger(decoded.tv) || decoded.tv < 0 ||
+      typeof decoded.fid !== 'string' || !decoded.fid
+    ) {
       return sendError(res, 'Geçersiz token.', HTTP_STATUS.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED);
     }
     const [users] = await pool.execute(
@@ -55,7 +62,7 @@ export const authenticateUser = async (req, res, next) => {
     if (
       users.length === 0 ||
       Number(users[0].is_active) !== 1 ||
-      Number(decoded.tv ?? 0) !== Number(users[0].token_version)
+      decoded.tv !== Number(users[0].token_version)
     ) {
       return sendError(
         res,
@@ -66,10 +73,10 @@ export const authenticateUser = async (req, res, next) => {
     }
 
     // Oturum (refresh token ailesi) kapatıldıysa (çıkış, çalıntı tespiti) erişim token'ı da geçersizdir
-    if (decoded.fid !== undefined) {
+    {
       const [active] = await pool.execute(
         'SELECT 1 FROM refresh_tokens WHERE family_id = ? AND user_id = ? AND revoked_at IS NULL LIMIT 1',
-        [String(decoded.fid), userId]
+        [decoded.fid, userId]
       );
       if (active.length === 0) {
         return sendError(res, 'Oturum sonlandırılmış; lütfen yeniden giriş yapın.', HTTP_STATUS.UNAUTHORIZED, ERROR_CODES.UNAUTHORIZED);

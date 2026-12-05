@@ -1,83 +1,99 @@
-# ÜLGEN - Akıllı Sağlık Bilekliği Backend API (v1.12)
+# ÜLGEN — Akıllı Sağlık Bilekliği Backend API (v1.15)
 
-**ÜLGEN** IoT akıllı sağlık bilekliği projesinin Node.js (Saf JavaScript ES Modules) + Express + MySQL (`mysql2/promise`) tabanlı backend servisidir. Veritabanı şeması [database/schema.sql](database/schema.sql) (v2, ayrıntılar: [database/README.md](database/README.md)) ve API sözleşmesi [endpoint.md](endpoint.md) esas alınarak geliştirilmiştir.
+ÜLGEN akıllı sağlık bilekliği projesinin backend'i: Node.js (saf JavaScript, ES Modules) + Express + MySQL (`mysql2/promise`).
 
-## Teknoloji Yığını
-
-- **Runtime:** Node.js (v18+)
-- **Dil:** Saf JavaScript (ES Modules)
-- **Web Framework:** Express.js
-- **Veritabanı:** MySQL 8+ (`mysql2/promise`, tüm bağlantılarda `SET time_zone = '+00:00'`)
-- **Kimlik Doğrulama:** Kullanıcı JWT'si (`Authorization: Bearer`, 1 saat) + dönen refresh token (30 gün). Roller: `monitored` (takip edilen) / `follower` (takip eden). Bileklik verisi BLE ile telefona, telefondan API'ye gelir (ESP32 → BLE → Flutter → API).
-
-## Kurulum ve Çalıştırma
-
-```bash
-npm install
-cp .env.example .env
-# .env içindeki DB_* ve JWT_SECRET değerlerini düzenleyin
-mysql -u root -p -e "CREATE DATABASE ulgen CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;"
-mysql -u root -p ulgen < database/schema.sql
-mysql -u root -p ulgen < database/migrations/003_api_v1_2_device_event_fields.sql
-mysql -u root -p ulgen < database/migrations/004_auth_roles_tokens.sql
-mysql -u root -p ulgen < database/migrations/005_profiles.sql
-mysql -u root -p ulgen < database/migrations/006_device_profiles.sql
-mysql -u root -p ulgen < database/migrations/007_measurement_extended_fields.sql
-mysql -u root -p ulgen < database/migrations/008_profile_access.sql
-mysql -u root -p ulgen < database/migrations/009_profile_thresholds_sync.sql
-mysql -u root -p ulgen < database/migrations/010_event_lifecycle.sql
-mysql -u root -p ulgen < database/migrations/011_push_notifications.sql
-npm start
+```text
+ESP32 bileklik ──BLE──▶ Flutter uygulaması ──HTTPS + JWT──▶ Node.js API ──▶ MySQL
 ```
 
-Gereken veritabanı sürümü: v2 şeması + `003` … `011`. Boş veritabanında `database/schema.sql` ve ardından `database/migrations/003_api_v1_2_device_event_fields.sql`; v1 veritabanında `preflight.sql` → `002` → `003` (her biri **bir kez**). Yerel kurulum için `bash database/setup_local.sh` durumu algılayıp doğru dosyaları uygular. Ayrıntılar: [database/README.md](database/README.md).
+ESP32'de Wi-Fi yoktur. Bütün istekleri oturum açmış kullanıcının telefonu, kullanıcı JWT'siyle gönderir. Roller: `monitored` (takip edilen, veri sahibi) ve `follower` (takip eden).
 
-Varsayılan Base URL: `http://localhost:3000/api/v1`
+## Dokümanlar
 
-## Swagger / OpenAPI Dokümantasyonu
+| Dosya | İçerik |
+|---|---|
+| [endpoint.md](endpoint.md) | **API sözleşmesi**: tüm uçlar, alanlar, örnekler, hata kodları. Tek doğruluk kaynağı |
+| [database/README.md](database/README.md) | Veritabanı: kurulum, migration listesi (001–014), veri kuralları |
+| [GELISTIRME_DURUMU.md](GELISTIRME_DURUMU.md) | Durum: adımlar, açık işler, kararlar, push kontrol listesi, sürüm geçmişi |
+| [AGENTS.md](AGENTS.md) | Ajan ve geliştirici kuralları (güvenlik, test, değişiklik akışı) |
 
-Sunucu çalışırken tarayıcı üzerinden Swagger UI sayfasına erişebilirsiniz:
+## Kurulum
 
-- Swagger UI: `http://localhost:3000/api-docs` (alternatif: `http://localhost:3000/api/v1/docs`)
-- OpenAPI 3.0 JSON: `http://localhost:3000/api-docs.json`
+Gereksinimler: Node.js 18+ ve MySQL 8+ (`mysql` ve `mysqldump` komutları PATH'te olmalı).
+
+```bash
+npm ci
+cp .env.example .env               # DB_* ve JWT_SECRET değerlerini düzenleyin
+bash database/setup_local.sh       # MySQL root şifresini sorar; yedek alır, eksik migration'ları uygular
+npm start                          # http://localhost:3000
+```
+
+Swagger UI: `http://localhost:3000/api-docs` · OpenAPI JSON: `/api-docs.json` · Base URL: `http://localhost:3000/api/v1`
 
 ## Test
 
-Testler bağlandıkları veritabanındaki **tüm kayıtları siler** ve yalnızca adında `test` geçen bir veritabanında çalışır:
+Testler bağlandıkları veritabanındaki **tüm kayıtları siler**. Adında `test` geçmeyen bir veritabanında çalışmayı reddederler.
 
 ```bash
-DB_NAME=ulgen_test npm test
+TEST_UPLOAD_DIR=$(mktemp -d)
+export DB_NAME=ulgen_test NODE_ENV=test ENABLE_EVENT_WORKER=false ENABLE_PHOTO_CLEANUP=false \
+       ENABLE_PUSH_WORKER=false ENABLE_ACCOUNT_PURGE=false UPLOAD_DIR="$TEST_UPLOAD_DIR"
+npm test                          # entegrasyon testleri (28 grup)
+node tests/contract.check.mjs     # endpoint.md GET örnekleri ↔ canlı yanıt (testlerden sonra; 26 uç)
 ```
 
-## Başlıca Endpoint'ler
+Migration doğrulama betikleri: `tests/*-migration.check.mjs` (ayrıntı: database/README.md §1).
 
-Tam sözleşme: [endpoint.md](endpoint.md) (v1.12).
+**Uç sözleşme testleri (QA):** `tests/qa/` izole bir MySQL'de (varsayılan port 3307) çalışır; gerçek sunucuya (3306) bağlanmayı reddeder. Her paket kendi `qa_<alan>_test` veritabanını kurar:
 
-- **Kimlik ve oturum:** `POST /auth/register`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `POST /auth/verify-email`, `POST /auth/verify-email/resend`, `POST /auth/forgot-password`, `POST /auth/reset-password`, `GET /me` (`GET /users/me` da çalışır)
-- **Profiller:** `POST/GET /profiles`, `GET/PUT/DELETE /profiles/:profile_id`, `PUT/GET/DELETE /profiles/:profile_id/photo` (hesap başına en fazla 5 profil; fotoğraflar `UPLOAD_DIR` altında saklanır, herkese açık sunulmaz)
-- **Bileklik–profil:** `POST /profiles/:profile_id/devices`, `DELETE /profiles/:profile_id/devices/:device_id`, `PUT /devices/:device_id/transfer` (başka profile taşıma veya kodla başka hesaba devir)
-- **Cihaz:** `GET/POST /me/devices`, `DELETE /me/devices/:deviceId`, `POST /me/devices/:deviceId/heartbeat`
-- **Ölçüm:** `POST /measurements/batch` (1–100 öğe, profil + bileklik, kısmi başarı), `POST /me/devices/:deviceId/measurements` (1–60 öğe, v1.2 uyumlu), `GET /me/measurements/latest`, `GET /me/measurements`, `GET /me/summary`
-- **Eşik ve cihaz ayarı:** `GET/PUT /me/thresholds`, `GET /me/fall-thresholds`, `GET/PUT /me/fall-thresholds/:activity_code`, `GET /me/device-config/:activity_code`
-- **Olaylar:** `POST /me/devices/:deviceId/events` (`fall`, `manual_sos`), `GET /me/events`, `PUT /me/events/:id`
-- **Acil kişiler:** `GET/POST /me/contacts`, `DELETE /me/contacts/:contactId`
-- **Erişim izinleri:** `POST/GET /me/access`, `PUT/DELETE /me/access/:id`
-- **Push token ve bildirim:** `POST /me/push-tokens`, `DELETE /me/push-tokens/:id`, `GET /me/notifications`, `PUT /me/notifications/:id/read`
-- **Yakın (salt okuma):** `GET /users/:id/measurements/latest`, `/measurements`, `/summary`, `/thresholds`, `/events`
+```bash
+bash tests/qa/reset-db.sh qa_ep_auth_test
+QA_DB=qa_ep_auth_test node tests/qa/endpoints/auth.test.mjs   # auth, devices, measurements, thresholds, events, profiles
+```
 
-Profil okumaları: `GET /profiles/:id/measurements/latest`, `/measurements`, `/summary`. Profil izni için `POST /profiles/:id/access` (`viewer_id`) veya `POST /me/access` (`viewer_id`, `profile_id`). Yalnızca tek aktif profil varsa eski istemcinin eksik `profile_id` alanı otomatik tamamlanır. Takipçiler yalnızca izinli profilleri listeler ve okur; eski `/users/:id/...` uçları izinli profillerin birleşimini gösterir. Mevcut izinler `008` ile mevcut aktif profillere yeniden onay olmadan taşınır; yeni profiller paylaşılmaz.
+## Ortam değişkenleri
 
-Profil eşikleri: `GET/PUT /profiles/:id/thresholds` (fizyolojik alanlar + `activity_id` + `fall_thresholds`), `GET /profiles/:id/device-config`, `POST /profiles/:id/thresholds/sync`. READY yanıtındaki `sync_id`, OK/ERR bildiriminde zorunludur. Başarı yalnız CFG_OK; heartbeat onay oluşturmaz. Profil/atama/sürüm değişikliği eski denemeyi kapatır. Eski eşik uçlarında çok profil varsa `?profile_id=...` seçilmelidir.
+Tam liste ve varsayılanlar: [.env.example](.env.example) ve `src/config/env.js`. Önemli olanlar:
 
-Olay yönetimi: `GET /events/:id`, `GET /profiles/:id/events`; geçmişte `status`, `event_type`, `severity`, `start_date`, `end_date` filtreleri. Warning varsayılan tercihte bildirim üretmez; kritikleşme aynı olay kimliğinde timer başlatır. Koşulun normale dönmesi ile kullanıcı kapatması ayrı tutulur; eski paket/anahtar yeni alarm yaratmaz. Deadline geçmiş pending kritik olay cancel/resolve ile iptal edilemez; worker escalated yapar. Telefon olay anahtarında `srv-` öneki ayrılmıştır, anahtarlar binary karşılaştırılır.
+| Değişken | Varsayılan | Anlamı |
+|---|---|---|
+| `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` | `127.0.0.1`, `3306`, `ulgen_app`, —, `ulgen` | MySQL bağlantısı |
+| `JWT_SECRET`, `JWT_EXPIRES_IN` | —, `3600` | Erişim token'ı |
+| `UPLOAD_DIR` | `uploads` | Profil fotoğrafları (statik sunulmaz) |
+| `ENABLE_EVENT_WORKER` | `true` | Acil durum geri sayım işçisi |
+| `ENABLE_PUSH_WORKER` | `false` | Push gönderimi (sağlayıcı adaptörü bağlanınca açılır) |
+| `ENABLE_PHOTO_CLEANUP` | `true` | Sahipsiz fotoğraf temizliği |
+| `ENABLE_ACCOUNT_PURGE`, `ACCOUNT_DATA_RETENTION_DAYS` | `true`, `0` | Silinen hesapların verisinin kalıcı temizliği |
+| `APP_VERSION_CACHE_MS` | `60000` | `app_versions` önbelleği |
 
-Adım 9 (v1.11): `POST /users/:id/access` yolunda id token sahibini gösterir; gövdede viewer_id ve tek profile_id veya atomik profile_ids seçimi bulunur. `PUT/DELETE /access/:id` eski `/me/access/:id` yollarıyla aynı yetkileri kullanır. N:M takip ilişkisi desteklenir. Kabul edilmiş seçimi tekrar göndermek onayı bozmaz; iptal sonrası yeniden davet pending olur. Kimlik doğrulamalı API'ler/fotoğraflar private,no-store kullanır; iptal sonrası aynı JWT ile yeni okumalar anında engellenir. DB migration yok, 010 yeterli.
+## Kod yapısı
 
+```text
+src/
+  app.js, server.js        Express uygulaması ve sunucu (işçileri başlatır)
+  config/                  env, db havuzu, swagger
+  constants/               HTTP/hata kodları, sabitler, sınırlar
+  routes/                  /auth /me /users /profiles /devices /measurements /events /access /app /support
+  controllers/             İnce HTTP katmanı
+  services/                İş kuralları ve SQL (transaction, kilit sırası, yetki)
+  middlewares/             JWT doğrulama, rol, dosya yükleme, hata eşleme
+  workers/                 event (geri sayım), push, photo.cleanup, account.purge
+  utils/                   doğrulama, yanıt biçimi, token, db yardımcıları
+database/                  schema.sql, migrations/, setup_local.sh
+tests/                     api.test.js, contract.check.mjs, migration kontrolleri
+```
 
-## Adım 10 — Push backend (v1.12)
+## Uç grupları (özet)
 
-Migration `011_push_notifications.sql` gereklidir (24 tablo). SOS/Düşme/Kritik/Uyarı kategorileri; olay detayı navigasyonu; kabul edilmiş profil iznine göre alıcılar; kurulum başına teslim ve deneme takibi; token kuşakları ve geçersiz token temizleme hazırdır. `GET/PUT /me/notification-preferences` yedi boolean alanı yönetir; warning varsayılan kapalıdır. Yeni SMS gönderimi yoktur.
+Ayrıntılar endpoint.md'dedir.
 
-Sağlayıcı henüz seçilmedi. İşçi varsayılan kapalıdır; sunucuda güvenilir adaptör `pushTransports` kayıt defterine bağlanmalı, ardından ENABLE_PUSH_WORKER açılmalıdır. Adaptör `send({provider,platform,token,payload,signal,idempotencyKey,deliveryId})` sözleşmesini uygular ve AbortSignal'a uyar. Payload sağlayıcıdan bağımsızdır; doğrudan FCM/APNs tel gövdesi değildir. Anahtar teslim kimliği ve token kuşağına özeldir. Kesin geçici hatalar en çok 5 kez denenir; belirsiz gönderim yeniden denenmez. Cihaz da notification_id ile tekrarları ayıklamalıdır.
-
-İzole sağlayıcı taklidi testleri gerçek teslim kanıtı değildir. [Android/iOS kontrol listesi](tests/ANDROID_IOS_PUSH_CHECKLIST.md) gerçek sağlayıcı ve cihazlarla tamamlanmalıdır.
+- **Kimlik:** `/auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout`, `/auth/verify-email`, `/auth/forgot-password`, `/auth/reset-password`, `GET /me`, `DELETE /users/me`.
+- **Profiller ve eşleştirme:** `/profiles`, `/profiles/:id/photo`, `/profiles/:id/devices`, `PUT /devices/:id/transfer`.
+- **Cihaz:** `/me/devices`, `.../heartbeat`, `.../status`, `.../connection-events`.
+- **Ölçüm:** `POST /measurements/batch`, `POST /me/devices/:id/measurements`, `GET /me/measurements…`, `GET /profiles/:id/measurements…`, özetler.
+- **Eşik ve cihaz ayarı:** `/me/thresholds`, `/me/fall-thresholds`, `/profiles/:id/thresholds`, `.../device-config`, `.../thresholds/sync`.
+- **Olay ve bildirim:**
+  - Olaylar: `POST /me/devices/:id/events`, `/me/events`, `/events/:id`, `/profiles/:id/events`.
+  - Bildirimler: `/me/notifications`, `/me/notification-preferences`, `/me/push-tokens`.
+- **Erişim ve acil kişiler:** `/me/access`, `/access/:id`, `/users/:id/access`, `/me/contacts`.
+- **Uygulama ve destek:** `GET /app/version`, `POST/GET /support/tickets`.

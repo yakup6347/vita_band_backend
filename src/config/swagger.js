@@ -1,4 +1,4 @@
-// OpenAPI 3.0 tanımı. Ayrıntılı alan kuralları ve örnekler için endpoint.md (v1.12) esas alınır.
+// OpenAPI 3.0 tanımı. Ayrıntılı alan kuralları ve örnekler için endpoint.md (v1.15) esas alınır.
 import { ACTIVITY_CODES } from '../constants/index.js';
 
 const bearer = [{ bearerAuth: [] }];
@@ -42,7 +42,7 @@ const measurementItemExample = {
 const ENDPOINTS = [
   ['get', '/health', 'Sistem', 'Servis sağlık kontrolü', { auth: false }],
   ['post', '/auth/register', 'Kimlik', 'Kullanıcı kaydı (role: monitored | follower)', { auth: false, status: 201, body: { full_name: 'Meryem Kılınç', email: 'meryem@example.com', password: 'StrongPassword123', role: 'monitored' } }],
-  ['post', '/auth/login', 'Kimlik', 'Giriş: erişim + refresh token, rol bilgisi', { auth: false, body: { email: 'meryem@example.com', password: 'StrongPassword123' } }],
+  ['post', '/auth/login', 'Kimlik', 'Giriş: erişim + refresh token, rol bilgisi (eksik alan 422 + details)', { auth: false, body: { email: 'meryem@example.com', password: 'StrongPassword123' } }],
   ['post', '/auth/refresh', 'Kimlik', 'Oturumu yenile (refresh token rotasyonu)', { auth: false, body: { refresh_token: 'REFRESH_TOKEN' } }],
   ['post', '/auth/logout', 'Kimlik', 'Oturumu (veya tüm oturumları) sonlandır', { auth: false, body: { refresh_token: 'REFRESH_TOKEN', all_sessions: false } }],
   ['post', '/auth/verify-email', 'Kimlik', 'E-posta doğrulama kodunu onayla', { auth: false, body: { token: 'EPOSTADAKI_KOD' } }],
@@ -51,11 +51,19 @@ const ENDPOINTS = [
   ['post', '/auth/reset-password', 'Kimlik', 'Kod ile yeni şifre belirle (tüm oturumlar kapanır)', { auth: false, body: { token: 'EPOSTADAKI_KOD', new_password: 'YeniSifre456' } }],
   ['get', '/me', 'Kimlik', 'Oturumdaki kullanıcı (rol dahil)'],
   ['get', '/users/me', 'Kimlik', 'GET /me ile aynı (geriye dönük uyumluluk)'],
+  ['delete', '/users/me', 'Hesap', 'Hesabı sil (şifre ile; kimlik anonimleşir, erişimler ve push tokenları kapanır, sağlık verisi temizlenir)', { body: { password: 'StrongPassword123' } }],
+  ['get', '/app/version', 'Uygulama', 'Minimum desteklenen / en güncel uygulama sürümü', { auth: false, params: [query('platform', { type: 'string', enum: ['android', 'ios'] }, 'Zorunlu'), query('version', { type: 'string', example: '1.2.3+45' }, 'Uygulamanın sürümü (opsiyonel)')] }],
+  ['post', '/support/tickets', 'Destek', 'Destek talebi oluştur (teknik hata kodu ve uygulama sürümü eklenebilir)', { status: 201, body: { category: 'bug', subject: 'Bileklik bağlantısı kopuyor', message: 'Yürüyüş sırasında bağlantı sık sık kopuyor.', error_code: 'BLE_GATT_133', app_version: '1.2.3+45', platform: 'android', os_version: 'Android 14', device_model: 'Pixel 7' } }],
+  ['get', '/support/tickets', 'Destek', 'Kendi destek taleplerim', { params: [...pagination, query('status', { type: 'string', enum: ['open', 'in_progress', 'resolved', 'closed'] })] }],
+  ['get', '/support/tickets/{id}', 'Destek', 'Destek talebi detayı', { params: [pathParam('id', 'Talep kimliği')] }],
 
   ['get', '/me/devices', 'Cihaz', 'Cihazları listele', { params: [query('include_inactive', { type: 'boolean' }, 'Pasif cihazlar da listelensin')] }],
   ['post', '/me/devices', 'Cihaz', 'Cihaz ekle (aynı kullanıcının pasif cihazı yeniden aktifleşir)', { status: 201, body: { device_code: 'GB-24A160B3C4D5', name: 'Ülgen Akıllı Bileklik', firmware_version: '1.0.0' } }],
   ['delete', '/me/devices/{deviceId}', 'Cihaz', 'Cihazı pasifleştir', { params: [pathParam('deviceId', 'Cihaz kimliği')] }],
   ['post', '/me/devices/{deviceId}/heartbeat', 'Cihaz', 'Cihaz durumu (telefon gönderir)', { params: [pathParam('deviceId', 'Cihaz kimliği')], body: { firmware_version: '1.0.0', battery_level: null, active_activity_code: 'slow_walk', applied_config_version: 3 } }],
+  ['post', '/me/devices/{deviceId}/status', 'Cihaz', 'Bileklik durumu + BLE bağlantı olayları (Flutter, JWT; idempotent event_id)', { params: [pathParam('deviceId', 'Cihaz kimliği')], body: { battery_level: 87, firmware_version: '1.0.1', active_activity_code: 'slow_walk', connection_events: [{ event_id: 'c0b8e6a2-1f4e-4a59-9d1e-2a7c3b5d6e7f', event_type: 'disconnected', occurred_at: '2026-12-03T10:15:02.120Z', reason: 'link_lost', platform_code: 8 }, { event_id: '5d1f0c3e-7a2b-4e8d-b6f1-9c0a2e4d6b8a', event_type: 'connected', occurred_at: '2026-12-03T10:17:40.500Z' }] } }],
+  ['get', '/me/devices/{deviceId}/status', 'Cihaz', 'Bileklik durumu: BLE (ble_status) ve aktarım (transfer_status) ayrı; son 24 saat kesinti sayısı', { params: [pathParam('deviceId', 'Cihaz kimliği')] }],
+  ['get', '/me/devices/{deviceId}/connection-events', 'Cihaz', 'BLE bağlantı/kesinti geçmişi (yeni → eski)', { params: [pathParam('deviceId', 'Cihaz kimliği'), ...pagination, query('event_type', { type: 'string', enum: ['connected', 'disconnected'] }), query('unexpected', { type: 'boolean' }), query('start_date', { type: 'string', format: 'date-time' }), query('end_date', { type: 'string', format: 'date-time' })] }],
   ['post', '/me/devices/{deviceId}/measurements', 'Ölçüm', 'Ölçüm gönder (1-60 öğe, idempotent, v1.2)', { params: [pathParam('deviceId', 'Cihaz kimliği')], body: { measurements: [measurementItemExample] } }],
   ['post', '/measurements/batch', 'Ölçüm', 'Profil + bileklik toplu ölçüm gönderimi (1-100 öğe, kısmi başarı)', {
     body: {
@@ -99,7 +107,7 @@ const ENDPOINTS = [
   ['put', '/me/events/{id}', 'Olay', 'Olayı iptal et / çöz', { params: [pathParam('id', 'Olay kimliği')], body: { action: 'cancel', resolution_reason: 'Kullanıcı güvende olduğunu onayladı.' } }],
 
   ['get', '/me/contacts', 'Acil kişi', 'Acil kişileri listele'],
-  ['post', '/me/contacts', 'Acil kişi', 'Acil kişi ekle', { status: 201, body: { linked_user_id: null, full_name: 'Ahmet Yılmaz', phone_number: '+905551112233', priority: 1 } }],
+  ['post', '/me/contacts', 'Acil kişi', 'Acil kişi ekle (phone_number E.164, ör. +905551112233)', { status: 201, body: { linked_user_id: null, full_name: 'Ahmet Yılmaz', phone_number: '+905551112233', priority: 1 } }],
   ['delete', '/me/contacts/{contactId}', 'Acil kişi', 'Acil kişiyi pasifleştir', { params: [pathParam('contactId', 'Kişi kimliği')] }],
 
   ['post', '/me/access', 'Erişim izni', 'Yakına erişim daveti gönder', { status: 201, body: { viewer_id: '2', profile_id: '12' } }],
@@ -214,12 +222,12 @@ export const swaggerSpec = {
   openapi: '3.0.3',
   info: {
     title: 'ÜLGEN IoT Akıllı Sağlık Bilekliği Backend API',
-    version: '1.12.0',
+    version: '1.15.0',
     description:
       'ESP32 → BLE → Flutter → Node.js API → MySQL. Tüm istekler kullanıcı JWT\'si ile yapılır; ' +
       'yazma işlemleri yalnızca role=monitored ve veri sahibi için; profil okumaları kabul edilmiş profil izniyle de yapılabilir. ' +
       'Yakın erişimi /profiles/{profileId} veya izinli profillerin birleşimi /users/{id} altındadır. ' +
-      'Erişim token\'ı süresi dolunca /auth/refresh kullanılır. Alan kuralları: endpoint.md v1.12.',
+      'Erişim token\'ı süresi dolunca /auth/refresh kullanılır. Alan kuralları: endpoint.md v1.15.',
   },
   servers: [{ url: '/', description: 'Bu sunucu' }],
   components: {
