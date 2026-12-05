@@ -15,10 +15,10 @@ const startServer = async () => {
   startPushWorker();
   startPhotoCleanup();
 
-  const server = app.listen(env.PORT, () => {
+  const server = app.listen(env.PORT, "0.0.0.0", () => {
     console.log('=================================================');
     console.log('🚀 ÜLGEN Backend Sunucusu Başlatıldı!');
-    console.log(`📡 URL: http://localhost:${env.PORT}`);
+    console.log(`📡 URL: http://0.0.0.0:${env.PORT}`);
     console.log(`📚 Swagger UI: http://localhost:${env.PORT}/api-docs`);
     console.log(`🩺 Health: http://localhost:${env.PORT}/api/v1/health`);
     console.log(`🌍 Ortam: ${env.NODE_ENV}`);
