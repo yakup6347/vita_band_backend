@@ -1,4 +1,5 @@
-import { startPushWorker,stopPushWorker } from './workers/push.worker.js';
+import { pushTransports, startPushWorker,stopPushWorker } from './workers/push.worker.js';
+import { createFcmTransport } from './push/fcm.transport.js';
 import app from './app.js';
 import { env } from './config/env.js';
 import { testDatabaseConnection, pool } from './config/db.js';
@@ -10,6 +11,13 @@ const startServer = async () => {
   const dbReady = await testDatabaseConnection();
   if (!dbReady) {
     console.warn('⚠️ Veritabanı bağlantısı kurulamadı; yine de HTTP sunucusu başlatılıyor.');
+  }
+
+  if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+    pushTransports.set('fcm', createFcmTransport());
+    console.log('📨 FCM bildirimi etkin.');
+  } else {
+    console.warn('⚠️ GOOGLE_APPLICATION_CREDENTIALS yok; FCM gönderimi kapalı.');
   }
 
   startEventWorker();
