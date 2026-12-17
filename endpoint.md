@@ -209,9 +209,9 @@ E,OK,<id>,<çalışma_ms>,<gecikmeli>,<act>,<ref_id>
 | `E,FALL` | Aynı uç ile `event_type: "fall"` (7.1) |
 | `E,OK` | "İYİYİM": SOS düğmesine basılı tutularak açık olay kapatıldı. `ref_id`'ye karşılık gelen olay `pending` ise `PUT /me/events/{id}` `{"action":"cancel"}`, `escalated` ise `{"action":"resolve"}` (7.4). SOS her zaman `escalated` olduğundan `resolve` gerekir |
 
-- **`event_key`:** Telefon her cihaz olay `id`'si için bir UUID üretir ve `id → UUID` eşlemesini kalıcı saklar. Aynı `id` yeniden geldiğinde aynı UUID gönderilir; sunucu tekrarı ikinci olay olarak kaydetmez. Cihaz `id`'si doğrudan anahtar yapılmaz: cihaz belleği silinirse numaralar baştan başlar.
+- **`event_key`:** Telefon her yeni cihaz olayı için bir UUID üretir ve eşlemeyi kalıcı saklar. Eşlemenin anahtarı bileklik + `(id, tür, çalışma_ms)` üçlüsüdür; değeri `event_key`, gönderilen `detected_at`/`activity_code` ve sunucunun döndürdüğü olay `id`'sidir. Cihaz yeniden gönderimde aynı üçlüyü yollar; telefon aynı UUID'yi **ve aynı gövdeyi** gönderir, sunucu tekrarı ikinci olay olarak kaydetmez. Aynı `id` farklı tür veya `çalışma_ms` ile gelirse cihaz belleği silinmiş ve numaralar baştan başlamıştır: yeni UUID üretilir. Cihaz `id`'si doğrudan anahtar yapılmaz.
 - **`ACK,<id>`:** Olay telefonda kalıcı kuyruğa yazılınca gönderilir. Sunucuya ulaşmayı beklemek gerekmez, ama kayıt yapılmadan ACK gönderilmez; aksi hâlde olay kaybolur.
-- **`detected_at`:** `gecikmeli = 0` ise paketin alındığı an. `gecikmeli = 1` ise bağlantı başındaki `BOOT,<sebep>,<çalışma_sn>` paketiyle aynı açılıştaki gerçek zaman hesaplanabilir. Önceki açılıştan kalan olayın gerçek zamanı bilinmez; alındığı an gönderilir. Telefon düşme ve SOS olayları, daha yeni ölçümler işlenmiş olsa da reddedilmez (7.1).
+- **`detected_at`:** Paketin telefona **ilk** ulaştığı an; yeniden gönderimlerde değişmez. `gecikmeli = 1` olsa da geriye dönük zaman hesaplanmaz. Sebep: `BOOT,<sebep>,<çalışma_sn>` (her bağlantıda bir kez, birim **saniye**) yalnızca o anki açılışın süresini verir. Olay paketi açılış kimliği taşımadığından önceki açılıştan kalan olay, bu açılışta bağlantısız oluşan olaydan ayırt edilemez. Kesin zaman için firmware'in olay paketine açılış sayacı eklemesi gerekir; eklenirse bu kural geriye uyumlu biçimde genişletilir. Geri sayım zaten sunucu kabul anından başladığından alarm akışı etkilenmez. Telefon düşme ve SOS olayları, daha yeni ölçümler işlenmiş olsa da reddedilmez (7.1).
 - `act = 255` ise `activity_code: null` gönderilir.
 
 > **Güvenlik notu:** Eşleşme Just Works'tür (PIN yok). Bluetooth açıkken ve kayıtlı telefon yokken menzildeki ilk telefon eşleşebilir. Kayıtlı telefon varsa yabancı eşleşmeler reddedilir.
@@ -784,7 +784,7 @@ Tüm alanlar opsiyoneldir; gönderilmeyen alan değişmez. Boş gövde (`{}`) ya
 
 - `battery_level`, `firmware_version`, `active_activity_code`, `applied_config_version`: heartbeat (3.7) ile aynı kurallar.
   - Mevcut firmware pil ölçmez; `battery_level: null` gönderilir.
-  - Aktivite değişikliği eski CFG_OK onayını geçersiz kılar.
+  - v1.16: Aktivite değişikliği CFG_OK onayını silmez (16.3).
 - `connection_events`: 0–50 öğeli dizi. Her öğe:
 
 | Alan | Kural |
