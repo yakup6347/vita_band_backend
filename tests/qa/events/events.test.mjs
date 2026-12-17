@@ -143,10 +143,18 @@ T('Telefon olay doğrulama 422: detected_at', async () => {
 
 T('Telefon olay doğrulama 422: activity_code, description, measurement_sample_id', async () => {
   const u = await ownerWithDevice();
-  for (const a of [undefined, null, '', 'flying', 'REST', 3]) {
+  for (const a of ['', 'flying', 'REST', 3]) {
+    const body = { event_key: uniq('a'), event_type: 'fall', detected_at: iso(-1000), activity_code: a };
+    assert.equal((await api(`/me/devices/${u.deviceId}/events`, { method: 'POST', token: u.token, body })).status, 422, `activity ${a}`);
+  }
+  // v1.16: activity_code opsiyonel (eksik/null -> 201, activity_code null)
+  for (const a of [undefined, null]) {
+    const x = await ownerWithDevice();
     const body = { event_key: uniq('a'), event_type: 'fall', detected_at: iso(-1000), activity_code: a };
     if (a === undefined) delete body.activity_code;
-    assert.equal((await api(`/me/devices/${u.deviceId}/events`, { method: 'POST', token: u.token, body })).status, 422, `activity ${a}`);
+    const r = await api(`/me/devices/${x.deviceId}/events`, { method: 'POST', token: x.token, body });
+    assert.equal(r.status, 201, `activity ${a}: ${r.text}`);
+    assert.equal(r.json.data.event.activity_code, null);
   }
   for (const d of ['', '   ', 'x'.repeat(501), 5, {}, true]) {
     assert.equal((await phoneEvent(u, u.deviceId, { description: d })).status, 422, `description ${JSON.stringify(d).slice(0, 20)}`);
@@ -276,7 +284,7 @@ T('Farklı event_key, açık aynı tür olay: aynı olaya birleşir (200); yeni 
   assert.equal(Number((await q('SELECT COUNT(*) c FROM events WHERE user_id=?', [u.id]))[0].c), 1);
 });
 
-T('İptal sonrası eski anahtar yeni alarm üretmez; fall aynı koşul sürerken yeni anahtarla da yeniden açılmaz', async () => {
+T('İptal sonrası eski anahtar yeni alarm üretmez; telefon fall ayrıktır: kapatıldıktan sonra yeni anahtarla yeni olay açar (201)', async () => {
   const u = await ownerWithDevice();
   const DT = iso(-3000);
   const a = (await phoneEvent(u, u.deviceId, { event_key: 'F-1', detected_at: DT })).json.data.event;
@@ -284,10 +292,10 @@ T('İptal sonrası eski anahtar yeni alarm üretmez; fall aynı koşul sürerken
   const again = await phoneEvent(u, u.deviceId, { event_key: 'F-1', detected_at: DT });
   assert.equal(again.status, 200); assert.equal(again.json.data.event.id, a.id); assert.equal(again.json.data.event.status, 'cancelled');
   const fresh = await phoneEvent(u, u.deviceId, { event_key: 'F-2', detected_at: DT });
-  assert.equal(fresh.status, 200, 'kapalı kritik olay aynı koşul sürerken yeniden açılmaz');
-  assert.equal(fresh.json.data.event.id, a.id);
-  assert.equal(fresh.json.data.event.status, 'cancelled');
-  assert.equal(Number((await q('SELECT COUNT(*) c FROM events WHERE user_id=?', [u.id]))[0].c), 1);
+  assert.equal(fresh.status, 201, 'kapatılan telefon fall olayından sonra yeni anahtar yeni olay açar');
+  assert.notEqual(fresh.json.data.event.id, a.id);
+  assert.equal(fresh.json.data.event.status, 'pending');
+  assert.equal(Number((await q('SELECT COUNT(*) c FROM events WHERE user_id=?', [u.id]))[0].c), 2);
 });
 
 T('manual_sos: kullanıcı kapatmasından sonra yeni anahtar yeni olay açar; eski anahtar eski olayı döner', async () => {
@@ -445,7 +453,9 @@ T('is_enabled=false: fizyolojik olay üretilmez; düşme bayrakları yine olay �
   const u = await ownerWithDevice(); await enable(u, { is_enabled: false });
   await measure(u, sample({ heart_rate_bpm: 190, severity_level: 2, spo2_percent: 80, measured_at: iso(-3000) }));
   assert.equal((await q("SELECT * FROM events WHERE user_id=? AND event_type IN ('high_heart_rate','low_heart_rate','low_spo2')", [u.id])).length, 0);
-  await measure(u, sample({ fall_candidate: true, measured_at: iso(-2000) }));
+  await measure(u, sample({ fall_candidate: true, measured_at: iso(-2500) }));
+  assert.equal((await q("SELECT * FROM events WHERE user_id=? AND event_type='fall'", [u.id])).length, 0, 'fall_candidate olay açmaz');
+  await measure(u, sample({ fall_detected: true, measured_at: iso(-2000) }));
   assert.equal((await q("SELECT * FROM events WHERE user_id=? AND event_type='fall'", [u.id])).length, 1);
 });
 
@@ -547,13 +557,12 @@ T('EVENT_COUNTDOWN_SECONDS=0: warning->critical doğrudan escalated', async () =
   } finally { env.EVENT_COUNTDOWN_SECONDS = old; }
 });
 
-T('Düşme: fall_candidate warning; fall_detected critical (aynı ID); safe_fall_test is_test', async () => {
+T('Düşme: fall_candidate olay açmaz; fall_detected critical + geri sayım açar; safe_fall_test is_test', async () => {
   const u = await ownerWithDevice(); await enable(u);
   await measure(u, sample({ fall_candidate: true, measured_at: iso(-3000) }));
-  const w = await q1("SELECT * FROM events WHERE user_id=? AND event_type='fall'", [u.id]);
-  assert.equal(w.severity, 'warning'); assert.equal(w.deadline_at, null);
+  assert.equal((await q("SELECT * FROM events WHERE user_id=? AND event_type='fall'", [u.id])).length, 0, 'fall_candidate olay açmaz');
   await measure(u, sample({ fall_candidate: true, fall_detected: true, measured_at: iso(-2000) }));
-  const c = await evOf(w.id);
+  const c = await q1("SELECT * FROM events WHERE user_id=? AND event_type='fall'", [u.id]);
   assert.equal(c.severity, 'critical'); assert.equal(c.status, 'pending'); assert.equal(c.countdown_seconds, 30);
   const u2 = await ownerWithDevice();
   await measure(u2, sample({ fall_candidate: true, fall_detected: true, activity_code: 'safe_fall_test', measured_at: iso(-1000) }));
@@ -561,11 +570,12 @@ T('Düşme: fall_candidate warning; fall_detected critical (aynı ID); safe_fall
   assert.equal(Number(t.is_test), 1);
 });
 
-T('Telefon fall bildirimi, daha yeni bir sunucu gözlemi varken 409', async () => {
+T('Telefon fall ayrık olaydır: daha yeni bir sunucu gözlemi (fall_candidate) olsa da eski zamanlı yeni anahtarlı fall 201 açılır', async () => {
   const u = await ownerWithDevice(); await enable(u);
   await measure(u, sample({ fall_candidate: true, measured_at: iso(-1000) }));
   const r = await phoneEvent(u, u.deviceId, { detected_at: iso(-30000) });
-  assert.equal(r.status, 409, r.text);
+  assert.equal(r.status, 201, r.text);
+  assert.equal(r.json.data.event.event_type, 'fall');
 });
 
 T('Sunucu anahtarı çakışması: eski telefon anahtarı srv-… yeni sunucu olayını yutmaz (rastgele anahtar)', async () => {

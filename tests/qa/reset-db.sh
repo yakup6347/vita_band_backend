@@ -15,5 +15,5 @@ M=(mysql --socket="$SOCK" -uroot)
   GRANT SELECT, INSERT, UPDATE, DELETE ON \`$DB\`.* TO '$APP_USER'@'127.0.0.1';
   GRANT SELECT, INSERT, UPDATE, DELETE ON \`$DB\`.* TO '$APP_USER'@'localhost';"
 "${M[@]}" "$DB" < "$ROOT/database/schema.sql"
-for f in "$ROOT"/database/migrations/0{03,04,05,06,07,08,09,10,11,12,13,14}_*.sql; do "${M[@]}" "$DB" < "$f"; done
+for f in "$ROOT"/database/migrations/0{03,04,05,06,07,08,09,10,11,12,13,14,15}_*.sql; do "${M[@]}" "$DB" < "$f"; done
 echo "✓ $DB: $("${M[@]}" -N -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='$DB'") tablo, son geçiş: $("${M[@]}" -N "$DB" -e 'SELECT MAX(version) FROM schema_migrations')"

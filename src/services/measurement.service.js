@@ -2,6 +2,8 @@ import pool from '../config/db.js';
 import { readScope } from './read-scope.js';
 import { AppError } from '../middlewares/error.middleware.js';
 import {
+  CRITICAL_PERSIST_MAX_GAP_MS,
+  CRITICAL_PERSIST_MS,
   ERROR_CODES,
   HTTP_STATUS,
   MAX_CONFIG_VERSION,
@@ -218,7 +220,8 @@ const validateFlutterBatchItem = (item, now) => {
   const spo2 = readNullableSensorNumber(e, item, 'spo2', { min: 0, max: 100 });
   const gsr = readNullableSensorNumber(e, item, 'gsr_change', { min: 0, max: 999 });
   const fallCandidate = readBinaryFlag(e, item, 'fall_candidate');
-  const severity = readNumber(e, item, 'level', { min: 0, max: 2, integer: true });
+  // Firmware v4 level göndermez: gönderilmezse/null ise önemi sunucu hesaplar (§7.2).
+  const severity = item.level === undefined || item.level === null ? null : readNumber(e, item, 'level', { min: 0, max: 2, integer: true });
 
   verifyOptionalFlag(e, item, 'heart_rate_valid', hr.valid, {
     allowNumeric: true,
@@ -296,19 +299,63 @@ const isSamePayload = (row, m, profileId) =>
   (row.movement ?? null) === m.movement &&
   toBool(row.wear_detected) === m.wearDetected;
 
+// Kritik eşik ölçütleri (ölçüm satırı veya doğrulanmış öğe için ortak)
+const CRITICAL_TESTS = {
+  high_heart_rate: (hr, _o2, t) => hr !== null && hr >= Number(t.hr_critical_high_bpm),
+  low_heart_rate: (hr, _o2, t) => hr !== null && hr < Number(t.hr_critical_low_bpm),
+  low_spo2: (_hr, o2, t) => o2 !== null && o2 <= Number(t.spo2_critical_low_percent),
+};
+
+// level gönderilmediğinde firmware'in eski "5 sn kritik aralıkta kaldı" kuralını sunucu uygular: aynı bileklik ve
+// profilde, aralarında 2,5 sn'den uzun boşluk olmayan kesintisiz geçerli kritik gözlemler en az 5 sn sürmeli.
+// Geçersiz (null) veya kritik olmayan geçerli ölçüm diziyi böler. Önceki satırlar aynı transaction'da da görünür.
+const criticalPersisted = async (conn, { deviceId, profileId }, m, t, eventType) => {
+  const test = CRITICAL_TESTS[eventType];
+  const end = m.measuredAt.getTime();
+  const [rows] = await conn.execute(
+    `SELECT measured_at, heart_rate_bpm, heart_rate_valid, spo2_percent, spo2_valid FROM measurements
+     WHERE device_id = ? AND profile_id <=> ? AND measured_at >= ? AND measured_at < ?
+     ORDER BY measured_at DESC, id DESC LIMIT 200`,
+    [deviceId, profileId, new Date(end - CRITICAL_PERSIST_MS - CRITICAL_PERSIST_MAX_GAP_MS), m.measuredAt]
+  );
+  let previous = end;
+  for (const r of rows) {
+    const at = new Date(toIsoUtc(r.measured_at)).getTime();
+    if (previous - at > CRITICAL_PERSIST_MAX_GAP_MS) return false;
+    const hr = toBool(r.heart_rate_valid) ? toNum(r.heart_rate_bpm) : null;
+    const o2 = toBool(r.spo2_valid) ? toNum(r.spo2_percent) : null;
+    if (!test(hr, o2, t)) return false;
+    if (end - at >= CRITICAL_PERSIST_MS) return true;
+    previous = at;
+  }
+  return false;
+};
+
 // Geçerli sensörün normale dönmesi ayrı bir gözlemdir; geçersiz/null veri koşulu temizlemez.
-const serverConditionsFor = (m,t) => {
-  const observations = [{eventType:'fall',severity:m.fallDetected === true ? 'critical' : m.fallCandidate ? 'warning' : null}];
+// v1.16: fall_candidate yalnızca saklanır, olay açmaz (firmware v4 düşmeyi E,FALL ile bildirir; telefon §7.1).
+// Aday penceresindeki (~8 sn) ölçüm düşme koşuluna hiç dokunmaz: ne açar ne temizler; sonraki normal ölçüm temizler.
+const serverConditionsFor = async (conn, ctx, m, t) => {
+  const observations = m.fallDetected === true ? [{eventType:'fall',severity:'critical'}]
+    : m.fallCandidate ? [] : [{eventType:'fall',severity:null}];
   if (!t || Number(t.is_enabled) !== 1) return observations;
-  const classify = (warn,critical) => critical && m.severityLevel === 2 ? 'critical' : warn ? 'warning' : null;
+  const hr = m.heartRateValid ? m.heartRateBpm : null;
+  const o2 = m.spo2Valid ? m.spo2Percent : null;
+  const classify = async (eventType, warn) => {
+    if (CRITICAL_TESTS[eventType](hr, o2, t)) {
+      if (m.severityLevel === 2) return 'critical';
+      if (m.severityLevel === null && await criticalPersisted(conn, ctx, m, t, eventType)) return 'critical';
+      return 'warning';
+    }
+    return warn ? 'warning' : null;
+  };
   if (m.heartRateValid && t.hr_warning_high_bpm !== null && t.hr_critical_high_bpm !== null) {
-    observations.push({eventType:'high_heart_rate',severity:classify(m.heartRateBpm >= Number(t.hr_warning_high_bpm),m.heartRateBpm >= Number(t.hr_critical_high_bpm))});
+    observations.push({eventType:'high_heart_rate',severity:await classify('high_heart_rate',m.heartRateBpm >= Number(t.hr_warning_high_bpm))});
   }
   if (m.heartRateValid && t.hr_warning_low_bpm !== null && t.hr_critical_low_bpm !== null) {
-    observations.push({eventType:'low_heart_rate',severity:classify(m.heartRateBpm < Number(t.hr_warning_low_bpm),m.heartRateBpm < Number(t.hr_critical_low_bpm))});
+    observations.push({eventType:'low_heart_rate',severity:await classify('low_heart_rate',m.heartRateBpm < Number(t.hr_warning_low_bpm))});
   }
   if (m.spo2Valid && t.spo2_warning_low_percent !== null && t.spo2_critical_low_percent !== null) {
-    observations.push({eventType:'low_spo2',severity:classify(m.spo2Percent <= Number(t.spo2_warning_low_percent),m.spo2Percent <= Number(t.spo2_critical_low_percent))});
+    observations.push({eventType:'low_spo2',severity:await classify('low_spo2',m.spo2Percent <= Number(t.spo2_warning_low_percent))});
   }
   return observations;
 };
@@ -363,7 +410,7 @@ const persistMeasurementItem = async (conn, { userId, deviceId, profileId, thres
 
   // 10 dakikadan eski (tamponlanmış) ölçümler olay üretmez
   if (now - m.measuredAt.getTime() <= TIME_RULES.EVENT_FRESHNESS_MS) {
-    for (const {eventType,severity} of serverConditionsFor(m,thresholds)) {
+    for (const {eventType,severity} of await serverConditionsFor(conn,{deviceId,profileId},m,thresholds)) {
       await EventService.observeCondition(conn, {
         userId,
         deviceId,

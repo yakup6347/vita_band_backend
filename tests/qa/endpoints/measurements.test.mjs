@@ -704,9 +704,9 @@ batchBad('wear_detected=2', { wear_detected: 2 }, 'wear_detected');
 batchBad('fall_detected=2', { fall_detected: 2 }, 'fall_detected');
 batchBad('gsr_valid çelişkisi', { gsr_raw: 5, gsr_valid: false }, 'gsr_valid');
 batchBad('stress_valid çelişkisi', { stress_index: null, stress_valid: true }, 'stress_valid');
-add('POST batch: zorunlu öğe alanı eksik (heart_rate/spo2/gsr_change/fall_candidate/level/measured_at/sample_id) → failed', async () => {
+add('POST batch: zorunlu öğe alanı eksik (heart_rate/spo2/gsr_change/fall_candidate/measured_at/sample_id; level opsiyonel) → failed', async () => {
   const o = await ownerWithDevice();
-  for (const f of ['heart_rate', 'spo2', 'gsr_change', 'fall_candidate', 'level', 'measured_at', 'sample_id']) {
+  for (const f of ['heart_rate', 'spo2', 'gsr_change', 'fall_candidate', 'measured_at', 'sample_id']) {
     const it = bi(); delete it[f];
     const r = await B(o, [it]);
     envelope(r, 200);
@@ -714,6 +714,11 @@ add('POST batch: zorunlu öğe alanı eksik (heart_rate/spo2/gsr_change/fall_can
     assert.ok(has(r.json.data.results[0].error, f), `${f}: ${JSON.stringify(r.json.data.results[0].error)}`);
   }
   assert.equal(await cnt(o.deviceId), 0);
+  const nl = bi(); delete nl.level;
+  const rl = await B(o, [nl]);
+  envelope(rl, 200);
+  assert.equal(rl.json.data.results[0].status, 'saved', `level eksik → saved: ${rl.text}`);
+  assert.equal(await cnt(o.deviceId), 1);
 });
 add('POST batch: öğe nesne değil → failed; sample_id geçersizse sample_id null', async () => {
   const o = await ownerWithDevice();

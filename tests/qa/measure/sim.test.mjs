@@ -352,7 +352,7 @@ add('C4: tarih filtresi zaman dilimsiz metin sunucu yerel saatine bağlı olmama
 // ---------------------------------------------------------------------------------------------
 const evDump = (evs) => evs.map((e) => `${e.id}:${e.event_type}:${e.severity}:${e.status}`).join(', ');
 
-add('D1: taze 8 dk senaryo (dinlenme/taşikardi/hipoksi/düşme/bradikardi) — olay dönemleri beklenenle birebir', async () => {
+add('D1: taze 8 dk senaryo (dinlenme/taşikardi/hipoksi/düşme adayı/bradikardi) — olay dönemleri beklenenle birebir; fall_candidate olay açmaz', async () => {
   const u = await newPatient();
   S.d = u;
   const segs = [
@@ -371,7 +371,9 @@ add('D1: taze 8 dk senaryo (dinlenme/taşikardi/hipoksi/düşme/bradikardi) — 
     for (const x of res) assert.equal(x.res.status, 200, x.res.text);
   }
   stats.packets += recs.length;
-  const exp = expectedEpisodes(recs);
+  const expAll = expectedEpisodes(recs);
+  // v1.16: fall_candidate olay açmaz; simülatörün düşme dönemleri yalnız aday paketlerdir → beklenen fall olayı yok
+  const exp = { ...expAll, fall: [] };
   const evs = await eventsOf(u.profileId);
   const bad = [];
   for (const type of ['high_heart_rate', 'low_heart_rate', 'low_spo2', 'fall']) {
@@ -396,7 +398,7 @@ add('D1: taze 8 dk senaryo (dinlenme/taşikardi/hipoksi/düşme/bradikardi) — 
   for (const t of types) if (!['high_heart_rate', 'low_heart_rate', 'low_spo2', 'fall'].includes(t)) bad.push(`beklenmeyen olay türü ${t}`);
   console.log(`      (dönemler: ${Object.entries(exp).map(([k, v]) => `${k}=${v.length}`).join(', ')}; olay: ${evs.length})`);
   assert.deepEqual(bad, []);
-  assert.ok(Object.values(exp).every((v) => Array.isArray(v)) && (exp.high_heart_rate?.length ?? 0) >= 2 && (exp.low_spo2?.length ?? 0) >= 1 && (exp.fall?.length ?? 0) >= 2, 'senaryo beklenen olayları içermeli');
+  assert.ok(Object.values(exp).every((v) => Array.isArray(v)) && (exp.high_heart_rate?.length ?? 0) >= 2 && (exp.low_spo2?.length ?? 0) >= 1 && (expAll.fall?.length ?? 0) >= 2, 'senaryo beklenen olayları içermeli (fall_candidate dönemleri olay açmaz)');
 });
 add('D2: tüm taze paketler yeniden gönderilince (iki uçtan) olay/ölçüm sayısı değişmez; olaylar tekrarlanmaz', async () => {
   const u = S.d;
@@ -501,11 +503,11 @@ const MATRIX = [
   ['hr null + spo2 80 level2 → yalnız low_spo2 critical', { hr: null, spo2: 80, level: 2 }, { low_spo2: 'critical' }],
   ['gsr 900 level1 → GSR olay üretmez', { gsr: 900, level: 1 }, {}],
   ['level2 + tüm değerler normal → olay yok', { hr: 70, spo2: 98, level: 2 }, {}],
-  ['fall_candidate=1 → fall warning (fizyolojik normal)', { fall: 1 }, { fall: 'warning' }],
-  ['fall_candidate=1 + fall_detected=0 → warning', { fall: 1, fall_detected: 0 }, { fall: 'warning' }],
+  ['fall_candidate=1 → olay açmaz (v1.16)', { fall: 1 }, {}],
+  ['fall_candidate=1 + fall_detected=0 → olay açmaz (v1.16)', { fall: 1, fall_detected: 0 }, {}],
   ['fall_detected=1 (candidate 0) → fall critical', { fall: 0, fall_detected: 1 }, { fall: 'critical' }],
   ['fall_detected=true + candidate=true → fall critical', { fall: 1, fall_detected: true }, { fall: 'critical' }],
-  ['hr 140 level2 + fall=1 → hr critical + fall warning', { hr: 140, level: 2, fall: 1 }, { high_heart_rate: 'critical', fall: 'warning' }],
+  ['hr 140 level2 + fall_candidate=1 → yalnız hr critical (aday olay açmaz)', { hr: 140, level: 2, fall: 1 }, { high_heart_rate: 'critical' }],
 ];
 add(`D6: eşik/level matrisi (${MATRIX.length} satır, iki uç dönüşümlü) — beklenen olay seti birebir`, async () => {
   const u = await newPatient();
@@ -540,7 +542,7 @@ add(`D6: eşik/level matrisi (${MATRIX.length} satır, iki uç dönüşümlü) �
   }
   assert.deepEqual(bad, []);
 });
-add('D7: eşikler kapalı (is_enabled=false) → fizyolojik olay yok, düşme olayı yine açılır', async () => {
+add('D7: eşikler kapalı (is_enabled=false) → fizyolojik olay yok; fall_candidate olay açmaz, fall_detected critical açar', async () => {
   const u = await ownerWithDevice(); // eşikler varsayılan: kapalı
   const th = await api(`/profiles/${u.profileId}/thresholds`, { token: u.token });
   assert.equal(th.json.data.is_enabled, false);
@@ -548,43 +550,54 @@ add('D7: eşikler kapalı (is_enabled=false) → fizyolojik olay yok, düşme ol
     { sample_id: uniq('K'), measured_at: iso(-3000), heart_rate: 200, spo2: 70, gsr_change: 5, fall_candidate: 1, level: 2 },
   ] } });
   assert.equal(r.json.data.saved_count, 1);
+  assert.deepEqual((await eventsOf(u.profileId)).map((e) => `${e.event_type}:${e.severity}`), [], 'aday olay açmaz');
+  const r2 = await api('/measurements/batch', { method: 'POST', token: u.token, body: { profile_id: u.profileId, device_id: u.deviceId, measurements: [
+    { sample_id: uniq('K'), measured_at: iso(-2000), heart_rate: 200, spo2: 70, gsr_change: 5, fall_candidate: 1, fall_detected: true, level: 2 },
+  ] } });
+  assert.equal(r2.json.data.saved_count, 1);
   const evs = await eventsOf(u.profileId);
-  assert.deepEqual(evs.map((e) => `${e.event_type}:${e.severity}`), ['fall:warning']);
+  assert.deepEqual(evs.map((e) => `${e.event_type}:${e.severity}`), ['fall:critical']);
 });
 add('D8: safe_fall_test aktivitesi → olaylar is_test=true; active_event_count test olaylarını saymaz', async () => {
   const u = await newPatient();
   const r = await api('/measurements/batch', { method: 'POST', token: u.token, body: { profile_id: u.profileId, device_id: u.deviceId, measurements: [
-    { sample_id: uniq('T'), measured_at: iso(-3000), heart_rate: 75, spo2: 98, gsr_change: 5, fall_candidate: 1, level: 1, activity_code: 'safe_fall_test' },
+    { sample_id: uniq('T'), measured_at: iso(-3000), heart_rate: 75, spo2: 98, gsr_change: 5, fall_candidate: 1, fall_detected: true, level: 1, activity_code: 'safe_fall_test' },
   ] } });
   assert.equal(r.json.data.saved_count, 1);
   const evs = await eventsOf(u.profileId);
   assert.equal(evs.length, 1); assert.equal(Boolean(evs[0].is_test), true); assert.equal(evs[0].event_type, 'fall');
   assert.equal((await api(`/profiles/${u.profileId}/summary`, { token: u.token })).json.data.active_event_count, 0);
 });
-add('D9: düşme paketi ~8 ardışık fall=1 → tek olay; false→true yükselen kenar yeni olay; olay ölçümle ve profille bağlı', async () => {
+add('D9: fall_candidate paketleri olay açmaz; ~8 ardışık fall_detected=true → tek olay; false→true yükselen kenar yeni olay; olay ölçümle ve profille bağlı', async () => {
   const u = await newPatient();
   const recs = timeline({ seed: 4004, endMs: Date.now() - 2000, segments: [{ kind: 'rest', secs: 20 }, { kind: 'fall', secs: 30, fallAt: [0, 20] }, { kind: 'rest', secs: 10 }], prefix: 'F' });
   const falls = recs.filter((r) => r.pkt.fall === 1).length;
   assert.equal(falls, 16, 'simülatör: 2 × 8 paket');
   for (const part of chunk(recs, 20)) assert.equal((await sendBatch(api, u.token, u.profileId, u.deviceId, part))[0].res.status, 200);
-  const evs = (await eventsOf(u.profileId)).filter((e) => e.event_type === 'fall');
+  assert.deepEqual((await eventsOf(u.profileId)).filter((e) => e.event_type === 'fall'), [], 'v1.16: fall_candidate olay açmaz');
+  // fall_detected=true paketleri (aynı iki düşme dönemi, taze zamanlarla)
+  const u2 = await newPatient();
+  const base = Date.now() - 60e3;
+  const items = Array.from({ length: 40 }, (_, i) => ({ sample_id: uniq('FD'), measured_at: new Date(base + i * 1000).toISOString(), heart_rate: 75, spo2: 98, gsr_change: 3, fall_candidate: 0, level: 0, activity_code: 'slow_walk', config_version: 1, fall_detected: (i >= 5 && i < 13) || (i >= 25 && i < 33) }));
+  const res = await api('/measurements/batch', { method: 'POST', token: u2.token, body: { profile_id: u2.profileId, device_id: u2.deviceId, measurements: items } });
+  assert.equal(res.json.data.saved_count, 40, res.text);
+  const evs = (await eventsOf(u2.profileId)).filter((e) => e.event_type === 'fall');
   assert.equal(evs.length, 2, evDump(evs));
-  const firstFall = recs.find((r) => r.pkt.fall === 1);
-  assert.equal(evs[0].detected_at.getTime(), firstFall.t);
+  assert.ok(evs.every((e) => e.severity === 'critical'));
+  assert.equal(evs[0].detected_at.getTime(), base + 5000);
   const [[m]] = await pool.query('SELECT sample_id, profile_id FROM measurements WHERE id=?', [evs[0].measurement_id]);
-  assert.equal(m.sample_id, firstFall.sample_id, 'olay ilk kaynak ölçüme bağlanır');
-  assert.equal(String(m.profile_id), String(u.profileId));
-  assert.ok(evs.every((e) => e.status === 'resolved'), 'warning dönemleri normale dönünce çözülür');
+  assert.equal(m.sample_id, items[5].sample_id, 'olay ilk kaynak ölçüme bağlanır');
+  assert.equal(String(m.profile_id), String(u2.profileId));
 });
-add('D10: profilsiz (atanmamış) bileklik — legacy ölçümde olay profile_id=null; sahibinin eski hesap eşiği kapalıysa fizyolojik olay yok', async () => {
+add('D10: profilsiz (atanmamış) bileklik — legacy fall_detected ölçümünde olay profile_id=null; sahibinin eski hesap eşiği kapalıysa fizyolojik olay yok', async () => {
   const u = await register();
   const d = await api('/me/devices', { method: 'POST', token: u.token, body: { device_code: uniq('GB'), name: 'X' } });
   const did = d.json.data.device.id;
-  const s = { sample_id: uniq('NP'), measured_at: iso(-2000), activity_code: 'rest', config_version: 1, heart_rate_bpm: 75, heart_rate_valid: true, spo2_percent: 98, spo2_valid: true, gsr_change_pct: 3, gsr_baseline_valid: true, fall_candidate: true, severity_level: 1 };
+  const s = { sample_id: uniq('NP'), measured_at: iso(-2000), activity_code: 'rest', config_version: 1, heart_rate_bpm: 75, heart_rate_valid: true, spo2_percent: 98, spo2_valid: true, gsr_change_pct: 3, gsr_baseline_valid: true, fall_candidate: true, fall_detected: true, severity_level: 1 };
   const r = await api(`/me/devices/${did}/measurements`, { method: 'POST', token: u.token, body: { measurements: [s] } });
   assert.equal(r.status, 200, r.text);
   const [evs] = await pool.query('SELECT event_type, severity, profile_id FROM events WHERE device_id=?', [did]);
-  assert.deepEqual(evs.map((e) => [e.event_type, e.severity, e.profile_id]), [['fall', 'warning', null]]);
+  assert.deepEqual(evs.map((e) => [e.event_type, e.severity, e.profile_id]), [['fall', 'critical', null]]);
 });
 
 // ---------------------------------------------------------------------------------------------

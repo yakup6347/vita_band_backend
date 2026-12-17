@@ -1,5 +1,5 @@
-// OpenAPI 3.0 tanımı. Ayrıntılı alan kuralları ve örnekler için endpoint.md (v1.15) esas alınır.
-import { ACTIVITY_CODES } from '../constants/index.js';
+// OpenAPI 3.0 tanımı. Ayrıntılı alan kuralları ve örnekler için endpoint.md (v1.16) esas alınır.
+import { FALL_ACTIVITY_CODES } from '../constants/index.js';
 
 const bearer = [{ bearerAuth: [] }];
 const ok = (description) => ({ description, content: { 'application/json': { schema: { $ref: '#/components/schemas/SuccessResponse' } } } });
@@ -13,7 +13,7 @@ const pathParam = (name, description, example = '1', extra = {}) => ({
 });
 const query = (name, schema, description) => ({ name, in: 'query', required: false, schema, description });
 const pagination = [query('page', { type: 'integer', minimum: 1, default: 1 }), query('limit', { type: 'integer', minimum: 1, maximum: 100, default: 20 })];
-const activityParam = pathParam('activityCode', 'Aktivite kodu', 'slow_walk', { enum: ACTIVITY_CODES });
+const activityParam = pathParam('activityCode', 'Aktivite kodu (general = firmware 255 yuvası)', 'slow_walk', { enum: FALL_ACTIVITY_CODES });
 
 const measurementItemExample = {
   sample_id: '6f1c2a7e-2b9d-4c51-9b7e-0f3a1d2c4b5e',
@@ -65,7 +65,7 @@ const ENDPOINTS = [
   ['get', '/me/devices/{deviceId}/status', 'Cihaz', 'Bileklik durumu: BLE (ble_status) ve aktarım (transfer_status) ayrı; son 24 saat kesinti sayısı', { params: [pathParam('deviceId', 'Cihaz kimliği')] }],
   ['get', '/me/devices/{deviceId}/connection-events', 'Cihaz', 'BLE bağlantı/kesinti geçmişi (yeni → eski)', { params: [pathParam('deviceId', 'Cihaz kimliği'), ...pagination, query('event_type', { type: 'string', enum: ['connected', 'disconnected'] }), query('unexpected', { type: 'boolean' }), query('start_date', { type: 'string', format: 'date-time' }), query('end_date', { type: 'string', format: 'date-time' })] }],
   ['post', '/me/devices/{deviceId}/measurements', 'Ölçüm', 'Ölçüm gönder (1-60 öğe, idempotent, v1.2)', { params: [pathParam('deviceId', 'Cihaz kimliği')], body: { measurements: [measurementItemExample] } }],
-  ['post', '/measurements/batch', 'Ölçüm', 'Profil + bileklik toplu ölçüm gönderimi (1-100 öğe, kısmi başarı)', {
+  ['post', '/measurements/batch', 'Ölçüm', 'Profil + bileklik toplu ölçüm gönderimi (1-100 öğe, kısmi başarı; level opsiyonel — gönderilmezse önemi sunucu hesaplar)', {
     body: {
       profile_id: '12',
       device_id: '5',
@@ -77,7 +77,7 @@ const ENDPOINTS = [
           spo2: 98,
           gsr_change: 12,
           fall_candidate: 0,
-          level: 1,
+          activity_code: 'slow_walk',
           fall_detected: 0,
           impact_g: 1.25,
           gsr_raw: 1500,
@@ -90,7 +90,7 @@ const ENDPOINTS = [
       ],
     },
   }],
-  ['post', '/me/devices/{deviceId}/events', 'Olay', 'Telefondan olay oluştur (fall, manual_sos)', { status: 201, params: [pathParam('deviceId', 'Cihaz kimliği')], body: { event_key: 'c3a1e2d4-7b8f-4e6a-9d1c-2f3b4a5c6d7e', event_type: 'fall', detected_at: '2026-12-02T12:30:00.000Z', activity_code: 'slow_walk', measurement_sample_id: null } }],
+  ['post', '/me/devices/{deviceId}/events', 'Olay', 'Telefondan olay oluştur (fall = E,FALL, manual_sos = E,SOS; activity_code null olabilir)', { status: 201, params: [pathParam('deviceId', 'Cihaz kimliği')], body: { event_key: 'c3a1e2d4-7b8f-4e6a-9d1c-2f3b4a5c6d7e', event_type: 'fall', detected_at: '2026-12-02T12:30:00.000Z', activity_code: 'slow_walk', measurement_sample_id: null } }],
 
   ['get', '/me/measurements/latest', 'Ölçüm', 'Son ölçüm ve son geçerli değerler'],
   ['get', '/me/measurements', 'Ölçüm', 'Ölçüm geçmişi', { params: [query('start_date', { type: 'string', format: 'date-time' }), query('end_date', { type: 'string', format: 'date-time' }), query('device_id', { type: 'string' }), ...pagination] }],
@@ -100,8 +100,8 @@ const ENDPOINTS = [
   ['put', '/me/thresholds', 'Eşik', 'Fizyolojik eşikleri değiştir (tam değiştirme)', { body: { hr_critical_low_bpm: 50, hr_warning_low_bpm: 60, hr_warning_high_bpm: 100, hr_critical_high_bpm: 120, spo2_critical_low_percent: 91, spo2_warning_low_percent: 95, gsr_warning_delta_pct: 10, gsr_high_delta_pct: 20, is_enabled: true } }],
   ['get', '/me/fall-thresholds', 'Eşik', 'Tüm aktivitelerin düşme eşikleri (m/s²)'],
   ['get', '/me/fall-thresholds/{activityCode}', 'Eşik', 'Tek aktivitenin düşme eşiği', { params: [activityParam] }],
-  ['put', '/me/fall-thresholds/{activityCode}', 'Eşik', 'Tek aktivitenin düşme eşiğini değiştir', { params: [activityParam], body: { freefall_threshold_mps2: 3.0, impact_threshold_mps2: 18.0, still_std_threshold_mps2: 1.4, still_duration_ms: 1000 } }],
-  ['get', '/me/device-config/{activityCode}', 'Eşik', 'Cihaza yazılacak ayar ve BLE komutları', { params: [activityParam] }],
+  ['put', '/me/fall-thresholds/{activityCode}', 'Eşik', 'Tek aktivitenin düşme eşiğini değiştir', { params: [activityParam], body: { freefall_threshold_mps2: 5.5, impact_threshold_mps2: 20.0, still_std_threshold_mps2: 1.4, still_duration_ms: 5000 } }],
+  ['get', '/me/device-config/{activityCode}', 'Eşik', 'Cihaza yazılacak tam ayar paketi (7 düşme yuvası) ve BLE komutları; yol parametresi yalnız doğrulanır', { params: [activityParam] }],
 
   ['get', '/me/events', 'Olay', 'Olayları listele', { params: [query('status', { type: 'string', enum: ['pending', 'cancelled', 'escalated', 'resolved'] }), ...pagination] }],
   ['put', '/me/events/{id}', 'Olay', 'Olayı iptal et / çöz', { params: [pathParam('id', 'Olay kimliği')], body: { action: 'cancel', resolution_reason: 'Kullanıcı güvende olduğunu onayladı.' } }],
@@ -145,8 +145,8 @@ const ENDPOINTS = [
   ['get', '/profiles/{profileId}/summary', 'Profil', 'İzinli profilin sağlık özeti', { params: [pathParam('profileId', 'Profil kimliği')] }],
   ['post', '/profiles/{profileId}/access', 'Erişim', 'Profil için takip daveti gönder', { status: 201, params: [pathParam('profileId', 'Profil kimliği')], body: { viewer_id: '2' } }],
   ['get', '/profiles/{profileId}/thresholds', 'Profil eşikleri', 'İzinli profilin fizyolojik/düşme eşikleri ve CFG durumu', { params: [pathParam('profileId', 'Profil kimliği')] }],
-  ['put', '/profiles/{profileId}/thresholds', 'Profil eşikleri', 'Profil eşiklerini ve seçili aktiviteyi tam değiştir', { params: [pathParam('profileId', 'Profil kimliği')], body: {"hr_critical_low_bpm": 50, "hr_warning_low_bpm": 60, "hr_warning_high_bpm": 100, "hr_critical_high_bpm": 120, "spo2_critical_low_percent": 91, "spo2_warning_low_percent": 95, "gsr_warning_delta_pct": 10, "gsr_high_delta_pct": 20, "is_enabled": true, "activity_id": 0, "fall_thresholds": {"freefall_threshold_mps2": 3, "impact_threshold_mps2": 18, "still_std_threshold_mps2": 1.4, "still_duration_ms": 1000}} }],
-  ['get', '/profiles/{profileId}/device-config', 'Profil eşikleri', 'Sahibi için seçili aktivitenin BLE komutları', { params: [pathParam('profileId', 'Profil kimliği')] }],
+  ['put', '/profiles/{profileId}/thresholds', 'Profil eşikleri', 'Profil eşiklerini ve activity_id (0-8, 255 = genel) yuvasının düşme eşiğini tam değiştir', { params: [pathParam('profileId', 'Profil kimliği')], body: {"hr_critical_low_bpm": 50, "hr_warning_low_bpm": 60, "hr_warning_high_bpm": 100, "hr_critical_high_bpm": 120, "spo2_critical_low_percent": 91, "spo2_warning_low_percent": 95, "gsr_warning_delta_pct": 10, "gsr_high_delta_pct": 20, "is_enabled": true, "activity_id": 0, "fall_thresholds": {"freefall_threshold_mps2": 5.5, "impact_threshold_mps2": 18, "still_std_threshold_mps2": 1.4, "still_duration_ms": 5000}} }],
+  ['get', '/profiles/{profileId}/device-config', 'Profil eşikleri', 'Sahibi için firmware v4 BLE ayar paketi (BEGIN,<sürüm> … 7 yuva … COMMIT)', { params: [pathParam('profileId', 'Profil kimliği')] }],
   ['post', '/profiles/{profileId}/thresholds/sync', 'Profil eşikleri', 'CFG_READY başlat; dönen sync_id ile CFG_OK/CFG_ERR bildir (5 dakika)', { params: [pathParam('profileId', 'Profil kimliği')], body: { device_id: '5', config_version: 1, status: 'CFG_READY' } }],
   ['get', '/events/{eventId}', 'Olay', 'Sahip veya profil izniyle olay detayı', { params: [pathParam('eventId', 'Olay kimliği')] }],
   ['get', '/profiles/{profileId}/events', 'Olay', 'İzinli profilin olay geçmişi', { params: [pathParam('profileId', 'Profil kimliği'), ...pagination] }],
@@ -222,12 +222,12 @@ export const swaggerSpec = {
   openapi: '3.0.3',
   info: {
     title: 'ÜLGEN IoT Akıllı Sağlık Bilekliği Backend API',
-    version: '1.15.0',
+    version: '1.16.0',
     description:
       'ESP32 → BLE → Flutter → Node.js API → MySQL. Tüm istekler kullanıcı JWT\'si ile yapılır; ' +
       'yazma işlemleri yalnızca role=monitored ve veri sahibi için; profil okumaları kabul edilmiş profil izniyle de yapılabilir. ' +
       'Yakın erişimi /profiles/{profileId} veya izinli profillerin birleşimi /users/{id} altındadır. ' +
-      'Erişim token\'ı süresi dolunca /auth/refresh kullanılır. Alan kuralları: endpoint.md v1.15.',
+      'Erişim token\'ı süresi dolunca /auth/refresh kullanılır. Alan kuralları: endpoint.md v1.16.',
   },
   servers: [{ url: '/', description: 'Bu sunucu' }],
   components: {

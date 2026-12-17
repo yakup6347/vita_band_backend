@@ -155,10 +155,10 @@ const matrix = [
   ['warning_enabled=true: hr warning gider', { warning_enabled: true }, 'hrw', true],
   ['warning_enabled=true, critical_enabled=false: hr warning gider', { warning_enabled: true, critical_enabled: false }, 'hrw', true],
   ['warning_enabled=true, push_enabled=false: hr warning yok', { warning_enabled: true, push_enabled: false }, 'hrw', false],
-  ['düşme warning varsayılan yok', {}, 'fallw', false],
-  ['warning_enabled=true, fall_enabled=true: düşme warning gider', { warning_enabled: true }, 'fallw', true],
-  ['warning_enabled=true, fall_enabled=false: düşme warning yok', { warning_enabled: true, fall_enabled: false }, 'fallw', false],
-  ['warning_enabled=false, fall_enabled=true: düşme warning yok', { warning_enabled: false, fall_enabled: true }, 'fallw', false],
+  ['v1.16 fall_candidate olay açmaz: varsayılan tercihle bildirim yok', {}, 'fallw', false],
+  ['v1.16 fall_candidate olay açmaz: warning_enabled=true, fall_enabled=true bile bildirim yok', { warning_enabled: true }, 'fallw', false],
+  ['warning_enabled=true, fall_enabled=false: hr warning gider (fall tercihi etkilemez)', { warning_enabled: true, fall_enabled: false }, 'hrw', true],
+  ['warning_enabled=false, fall_enabled=true: hr warning yok', { warning_enabled: false, fall_enabled: true }, 'hrw', false],
   ['sound/vibration kapalı bildirimi engellemez', { sound_enabled: false, vibration_enabled: false }, 'sos', true],
 ];
 for (const [name, pv, scene, expected] of matrix) {
@@ -171,7 +171,12 @@ for (const [name, pv, scene, expected] of matrix) {
       else if (scene === 'fall') eid = (await phoneEvent(u, u.deviceId)).json.data.event.id;
       else if (scene === 'hr') { await measure(u, sample({ heart_rate_bpm: 140, severity_level: 2, measured_at: iso(-2000) })); eid = (await q1("SELECT id FROM events WHERE user_id=? AND event_type='high_heart_rate'", [u.id])).id; }
       else if (scene === 'hrw') { await measure(u, sample({ heart_rate_bpm: 110, severity_level: 1, measured_at: iso(-2000) })); eid = (await q1("SELECT id FROM events WHERE user_id=? AND event_type='high_heart_rate'", [u.id])).id; }
-      else { await measure(u, sample({ fall_candidate: true, measured_at: iso(-2000) })); eid = (await q1("SELECT id FROM events WHERE user_id=? AND event_type='fall'", [u.id])).id; }
+      else {
+        await measure(u, sample({ fall_candidate: true, measured_at: iso(-2000) }));
+        assert.equal((await q("SELECT id FROM events WHERE user_id=? AND event_type='fall'", [u.id])).length, 0, 'fall_candidate olay açmaz');
+        assert.equal(Number((await q('SELECT COUNT(*) c FROM notifications WHERE recipient_user_id=?', [f.id]))[0].c), 0);
+        return;
+      }
       const got = (await notesOf(eid)).some((n) => String(n.recipient_user_id) === f.id);
       assert.equal(got, expected);
     });

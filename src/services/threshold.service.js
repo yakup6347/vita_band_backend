@@ -2,18 +2,20 @@ import pool from '../config/db.js';
 import { withTransaction } from '../utils/db.js';
 import { AppError } from '../middlewares/error.middleware.js';
 import {
-  ACTIVITY_CODES,
-  DEFAULT_FALL_THRESHOLD,
   DEFAULT_THRESHOLDS,
   ERROR_CODES,
+  FALL_ACTIVITY_CODES,
+  FALL_FIELDS,
+  FIRMWARE_FALL_SLOTS,
   HTTP_STATUS,
   MAX_CONFIG_VERSION,
+  defaultFallThreshold,
 } from '../constants/index.js';
 import { toBool, toIsoUtc, toNum, toStringId } from '../utils/apiResponse.js';
 import { FieldErrors, readBoolean, readNumber } from '../utils/validation.js';
 
 export const THRESHOLD_FIELDS = Object.keys(DEFAULT_THRESHOLDS);
-export const FALL_FIELDS = Object.keys(DEFAULT_FALL_THRESHOLD);
+export { FALL_FIELDS };
 
 export const formatThreshold = (row) => ({
   user_id: toStringId(row.user_id),
@@ -82,14 +84,15 @@ export const validateThresholdBody = (body) => {
   };
 };
 
+// Firmware v4 validFall() ile aynı aralıklar
 export const validateFallBody = (body) => {
   const e = new FieldErrors();
-  const ff = read4(e, body, 'freefall_threshold_mps2', { min: 0.5, max: 5.0 });
-  const imp = read4(e, body, 'impact_threshold_mps2', { min: 5.0, max: 60.0 });
+  const ff = read4(e, body, 'freefall_threshold_mps2', { min: 0.5, max: 8.0 });
+  const imp = read4(e, body, 'impact_threshold_mps2', { min: 10.0, max: 60.0 });
   const still = read4(e, body, 'still_std_threshold_mps2', { min: 0.1, max: 5.0 });
-  const ms = read4(e, body, 'still_duration_ms', { min: 300, max: 5000, integer: true });
-  if (ff !== undefined && imp !== undefined && !(imp > ff)) {
-    e.add('impact_threshold_mps2', 'impact_threshold_mps2 > freefall_threshold_mps2 olmalıdır.');
+  const ms = read4(e, body, 'still_duration_ms', { min: 300, max: 10000, integer: true });
+  if (ff !== undefined && imp !== undefined && !(imp > ff + 5)) {
+    e.add('impact_threshold_mps2', 'impact_threshold_mps2 > freefall_threshold_mps2 + 5 olmalıdır.');
   }
   e.throwIfAny('Düşme eşiği doğrulanamadı.');
   return {
@@ -101,7 +104,7 @@ export const validateFallBody = (body) => {
 };
 
 const assertActivityCode = (code) => {
-  if (!ACTIVITY_CODES.includes(code)) {
+  if (!FALL_ACTIVITY_CODES.includes(code)) {
     throw new AppError('Aktivite kodu bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
   }
 };
@@ -115,11 +118,11 @@ export const ensureUserConfig = async (conn, userId) => {
     [userId, ...THRESHOLD_FIELDS.map((f) => DEFAULT_THRESHOLDS[f])]
   );
   const [[t]] = await conn.execute('SELECT config_version FROM thresholds WHERE user_id = ?', [userId]);
-  const values = ACTIVITY_CODES.map(() => `(?, ?, ${FALL_FIELDS.map(() => '?').join(', ')}, ?)`).join(', ');
-  const params = ACTIVITY_CODES.flatMap((code) => [
+  const values = FALL_ACTIVITY_CODES.map(() => `(?, ?, ${FALL_FIELDS.map(() => '?').join(', ')}, ?)`).join(', ');
+  const params = FALL_ACTIVITY_CODES.flatMap((code) => [
     userId,
     code,
-    ...FALL_FIELDS.map((f) => DEFAULT_FALL_THRESHOLD[f]),
+    ...FALL_FIELDS.map((f) => defaultFallThreshold(code)[f]),
     t.config_version,
   ]);
   await conn.execute(
@@ -138,26 +141,51 @@ const bumpConfigVersion = async (conn, userId) => {
   return Number(row.config_version);
 };
 
-export const buildDeviceConfig = (t, f, activityCode) => {
+// Firmware v4 ayar protokolü (endpoint.md §2.4): BEGIN,<sürüm> · HR · O2 · GS · 7 yuva için F1/F2 · COMMIT.
+// falls: activity_code → satır. Cihaz CFG_OK,<sürüm> ile aynı sürümü geri bildirir.
+export const buildDeviceConfig = (t, falls) => {
   const n = (x) => String(Number(x));
   const mps2 = (x) => (Number.isInteger(Number(x)) ? Number(x).toFixed(1) : String(Number(x)));
-  const activityId = ACTIVITY_CODES.indexOf(activityCode);
-
+  const version = Number(t.config_version);
   return {
-    activity_code: activityCode,
-    activity_id: activityId,
-    config_version: Number(t.config_version),
+    config_version: version,
     ble_commands: [
-      'BEGIN',
-      `ACT,${activityId}`,
+      `BEGIN,${version}`,
       `HR,${n(t.hr_critical_low_bpm)},${n(t.hr_warning_low_bpm)},${n(t.hr_warning_high_bpm)},${n(t.hr_critical_high_bpm)}`,
       `O2,${n(t.spo2_critical_low_percent)},${n(t.spo2_warning_low_percent)}`,
       `GS,${n(t.gsr_warning_delta_pct)},${n(t.gsr_high_delta_pct)}`,
-      `F1,${mps2(f.freefall_threshold_mps2)},${mps2(f.impact_threshold_mps2)}`,
-      `F2,${mps2(f.still_std_threshold_mps2)},${n(f.still_duration_ms)}`,
+      ...FIRMWARE_FALL_SLOTS.map(([id, code]) => `F1,${id},${mps2(falls[code].freefall_threshold_mps2)},${mps2(falls[code].impact_threshold_mps2)}`),
+      ...FIRMWARE_FALL_SLOTS.map(([id, code]) => `F2,${id},${mps2(falls[code].still_std_threshold_mps2)},${n(falls[code].still_duration_ms)}`),
       'COMMIT',
     ],
   };
+};
+
+// Cihaza yazılacak tüm alanlar firmware aralığında mı? Değilse 409 (alan adları ayrıntıda).
+export const assertDeviceConfigValid = (t, fallRows) => {
+  const details = [];
+  try { validateThresholdBody({ ...t, is_enabled: Number(t.is_enabled) === 1 }); }
+  catch (err) { if (!(err instanceof AppError)) throw err; details.push(...(err.details || [])); }
+  const falls = {};
+  for (const [, code] of FIRMWARE_FALL_SLOTS) {
+    const row = fallRows.find((r) => r.activity_code === code);
+    if (!row) { details.push({ field: `fall_thresholds.${code}`, reason: 'Tanımlı değil.' }); continue; }
+    try { validateFallBody(row); }
+    catch (err) {
+      if (!(err instanceof AppError)) throw err;
+      details.push(...(err.details || []).map((d) => ({ ...d, field: `fall_thresholds.${code}.${d.field}` })));
+    }
+    falls[code] = row;
+  }
+  if (details.length) {
+    throw new AppError(
+      'Cihaz ayarları eksik veya firmware aralığı dışında; eşikleri güncelleyin.',
+      HTTP_STATUS.CONFLICT,
+      ERROR_CODES.CONFLICT,
+      details
+    );
+  }
+  return buildDeviceConfig(t, falls);
 };
 
 export class ThresholdService {
@@ -196,7 +224,7 @@ export class ThresholdService {
     const byCode = new Map(rows.map((r) => [r.activity_code, r]));
     return {
       config_version: await this.getConfigVersion(userId),
-      fall_thresholds: ACTIVITY_CODES.filter((c) => byCode.has(c)).map((c) => formatFallThreshold(byCode.get(c))),
+      fall_thresholds: FALL_ACTIVITY_CODES.filter((c) => byCode.has(c)).map((c) => formatFallThreshold(byCode.get(c))),
     };
   }
 
@@ -227,15 +255,13 @@ export class ThresholdService {
     return this.getFallThreshold(userId, activityCode);
   }
 
-  // Cihaza yazılacak tek ayar seti + BLE komutları (endpoint.md §2.4, §6.5)
+  // Cihaza yazılacak tam ayar paketi + BLE komutları (endpoint.md §2.4, §6.5). Yol parametresi eski
+  // istemciler için doğrulanır; firmware v4 tüm yuvaları birlikte aldığından paket aktiviteden bağımsızdır.
   static async getDeviceConfig(userId, activityCode) {
     assertActivityCode(activityCode);
     await withTransaction((conn) => ensureUserConfig(conn, userId));
     const [[t]] = await pool.execute('SELECT * FROM thresholds WHERE user_id = ?', [userId]);
-    const [[f]] = await pool.execute(
-      'SELECT * FROM fall_thresholds WHERE user_id = ? AND activity_code = ?',
-      [userId, activityCode]
-    );
+    const [falls] = await pool.execute('SELECT * FROM fall_thresholds WHERE user_id = ?', [userId]);
 
     const missing = THRESHOLD_FIELDS.filter((k) => t[k] === null);
     if (missing.length > 0) {
@@ -247,6 +273,6 @@ export class ThresholdService {
       );
     }
 
-    return buildDeviceConfig(t, f, activityCode);
+    return assertDeviceConfigValid(t, falls);
   }
 }

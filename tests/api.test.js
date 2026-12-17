@@ -1,4 +1,4 @@
-// ÜLGEN API v1.15 entegrasyon testleri.
+// ÜLGEN API v1.16 entegrasyon testleri.
 // UYARI: Başlangıçta bağlandığı veritabanındaki TÜM kayıtları siler. Yalnızca ayrı bir test veritabanında çalıştırın.
 import assert from 'node:assert/strict';
 import { processQueuedPushNotifications } from '../src/workers/push.worker.js';
@@ -127,7 +127,7 @@ const runTests = async () => {
     await check('Health, Swagger ve 404 formatı', async () => {
       const h = await api('/health');
       assert.equal(h.status, 200);
-      assert.equal(h.json.data.version, '1.15.0');
+      assert.equal(h.json.data.version, '1.16.0');
 
       const origin = baseUrl.replace('/api/v1', '');
       assert.match(await (await fetch(`${origin}/api-docs/`)).text(), /swagger-ui/i);
@@ -174,7 +174,7 @@ const runTests = async () => {
       assert.equal(Number(t.is_enabled), 0);
       assert.equal(Number(t.config_version), 1);
       const [[{ n }]] = await pool.query('SELECT COUNT(*) n FROM fall_thresholds WHERE user_id = ?', [owner.id]);
-      assert.equal(Number(n), 9);
+      assert.equal(Number(n), 10, '9 aktivite + firmware 255 yuvası (general)');
     });
 
     await check('Giriş, GET /me ve pasif hesapta e-posta gizliliği', async () => {
@@ -830,14 +830,16 @@ const runTests = async () => {
       assert.equal(put.json.data.config_version, 2);
 
       const falls = await api('/me/fall-thresholds', { token: owner.token });
-      assert.equal(falls.json.data.fall_thresholds.length, 9);
+      assert.equal(falls.json.data.fall_thresholds.length, 10);
       assert.equal(falls.json.data.fall_thresholds[0].activity_code, 'rest');
+      assert.equal(falls.json.data.fall_thresholds[9].activity_code, 'general');
+      assert.equal(falls.json.data.fall_thresholds[0].freefall_threshold_mps2, 5.5, 'firmware v4 varsayılanı');
       assert.equal(falls.json.data.config_version, 2);
 
       const badFall = await api('/me/fall-thresholds/slow_walk', { method: 'PUT', token: owner.token, body: { freefall_threshold_mps2: 3, impact_threshold_mps2: 2, still_std_threshold_mps2: 1.4, still_duration_ms: 1000 } });
       assert.equal(badFall.status, 422);
       const putFall = await api('/me/fall-thresholds/slow_walk', { method: 'PUT', token: owner.token, body: { freefall_threshold_mps2: 3, impact_threshold_mps2: 20, still_std_threshold_mps2: 1.4, still_duration_ms: 1000 } });
-      assert.equal(putFall.status, 200);
+      assert.equal(putFall.status, 200, JSON.stringify(putFall.json));
       assert.equal(putFall.json.data.impact_threshold_mps2, 20);
       assert.equal(putFall.json.data.config_version, 3);
       assert.equal((await api('/me/fall-thresholds/walking', { token: owner.token })).status, 404);
@@ -846,15 +848,27 @@ const runTests = async () => {
       assert.equal(cfg.status, 200);
       assert.equal(cfg.json.data.config_version, 3);
       assert.deepEqual(cfg.json.data.ble_commands, [
-        'BEGIN',
-        'ACT,1',
+        'BEGIN,3',
         'HR,50,60,100,120',
         'O2,91,95',
         'GS,10,20',
-        'F1,3.0,20.0',
-        'F2,1.4,1000',
+        'F1,0,5.5,18.0',
+        'F1,1,3.0,20.0',
+        'F1,2,5.5,24.0',
+        'F1,3,5.5,20.0',
+        'F1,4,5.5,20.0',
+        'F1,5,5.5,24.0',
+        'F1,255,5.5,20.0',
+        'F2,0,1.4,5000',
+        'F2,1,1.4,1000',
+        'F2,2,1.4,5000',
+        'F2,3,1.4,5000',
+        'F2,4,1.4,5000',
+        'F2,5,1.4,5000',
+        'F2,255,1.4,5000',
         'COMMIT',
       ]);
+      assert.equal(cfg.json.data.activity_code, undefined, 'v1.16: paket aktiviteden bağımsız');
 
       const hb = await api(`/me/devices/${deviceId}/heartbeat`, { method: 'POST', token: owner.token, body: { applied_config_version: 1 } });
       assert.equal(hb.json.data.config_up_to_date, false);
@@ -1525,6 +1539,8 @@ const runTests = async () => {
       assert.equal((await put(a,{...settings,hr_critical_low_bpm:50.001,hr_warning_low_bpm:50.002})).status,422,'DB hassasiyetinde eşitlenen nabız eşikleri reddedilir');
       assert.equal((await put(a,{...settings,fall_thresholds:{...settings.fall_thresholds,freefall_threshold_mps2:5,impact_threshold_mps2:5.00001}})).status,422);
       assert.equal((await put(a,{...settings,activity_id:9})).status,422);
+      assert.equal((await put(a,{...settings,fall_thresholds:{...settings.fall_thresholds,freefall_threshold_mps2:5.5,impact_threshold_mps2:10.5}})).status,422,'firmware v4: darbe > serbest düşüş + 5');
+      assert.equal((await put(a,{...settings,fall_thresholds:{...settings.fall_thresholds,still_duration_ms:10001}})).status,422);
       assert.equal((await put(a,settings,X.token)).status,404);
       assert.equal((await get(a,V.token)).status,404);
       assert.equal((await put(a,settings,V.token)).status,403);
@@ -1538,8 +1554,12 @@ const runTests = async () => {
       assert.equal((await get(c)).json.data.hr_critical_high_bpm,120,'yeni profil başka profilin değişen eşiklerini almaz');
       const cfg = await api(`/profiles/${a}/device-config`,{token:U.token});
       assert.equal(cfg.status,200,JSON.stringify(cfg.json));
-      assert.equal(cfg.json.data.activity_id,1);
-      assert.equal(cfg.json.data.ble_commands[2],'HR,50,60,100,180');
+      assert.equal(cfg.json.data.activity_id,undefined,'v1.16: paket tüm yuvaları içerir');
+      assert.equal(cfg.json.data.ble_commands[0],`BEGIN,${version}`);
+      assert.equal(cfg.json.data.ble_commands[1],'HR,50,60,100,180');
+      assert.ok(cfg.json.data.ble_commands.includes('F1,1,3.0,20.0'),'activity_id 1 = slow_walk yuvası');
+      assert.ok(cfg.json.data.ble_commands.includes('F1,255,5.5,20.0'));
+      assert.equal(cfg.json.data.ble_commands.length,19);
       assert.equal((await api('/me/thresholds',{token:U.token})).status,409);
       assert.equal((await api(`/me/thresholds?profile_id=${a}`,{token:U.token})).json.data.hr_critical_high_bpm,180);
       const invite = await api(`/profiles/${a}/access`,{method:'POST',token:U.token,body:{viewer_id:V.id}});
@@ -1578,9 +1598,9 @@ const runTests = async () => {
       assert.equal((await sync('CFG_ERR',{sync_id:token3})).status,409);
       assert.equal((await get(a)).json.data.config_up_to_date,true);
       assert.equal((await heartbeat({applied_config_version:999})).json.data.applied_config_version,version,'heartbeat onaylı sürümü ezemez');
-      assert.equal((await heartbeat({active_activity_code:'rest'})).json.data.config_up_to_date,false);
-      assert.equal((await sync('CFG_OK',{sync_id:token3})).status,409,'aktivite sapmasında eski onay geçersizleşir');
-      assert.equal((await heartbeat({active_activity_code:'slow_walk'})).json.data.config_up_to_date,false,'heartbeat eski onayı diriltemez');
+      assert.equal((await heartbeat({active_activity_code:'rest'})).json.data.config_up_to_date,true,'v1.16: algılanan aktivite ayar onayını bozmaz');
+      assert.equal((await heartbeat({active_activity_code:null})).json.data.config_up_to_date,true);
+      assert.equal((await sync('CFG_OK',{sync_id:token3})).json.data.config_up_to_date,true,'aynı sonucun tekrarı idempotent');
       const restoreReady = await sync('CFG_READY');
       assert.equal((await sync('CFG_OK',{sync_id:restoreReady.json.data.sync.sync_id})).json.data.config_up_to_date,true);
       const updates = await Promise.all([put(a,settings),put(a,settings)]);
@@ -1629,7 +1649,7 @@ const runTests = async () => {
       assert.equal((await get(a,V.token)).status,404);
       assert.equal((await put(a,{...settings,activity_id:2,fall_thresholds:{...settings.fall_thresholds,impact_threshold_mps2:22}})).status,200);
       assert.equal((await api(`/me/fall-thresholds/slow_walk?profile_id=${a}`,{token:U.token})).json.data.impact_threshold_mps2,20,'diğer aktivite eşikleri korunur');
-      assert.equal((await api(`/me/fall-thresholds?profile_id=${a}`,{token:U.token})).json.data.fall_thresholds.length,9);
+      assert.equal((await api(`/me/fall-thresholds?profile_id=${a}`,{token:U.token})).json.data.fall_thresholds.length,10);
       await pool.execute('UPDATE profile_thresholds SET hr_critical_low_bpm = NULL,is_enabled = FALSE WHERE profile_id = ?',[a]);
       assert.equal((await get(a)).json.data.hr_critical_low_bpm,null,'bilinmeyen eşik uydurulmaz');
       assert.equal((await api(`/profiles/${a}/device-config`,{token:U.token})).status,409,'eksik eşik BLE komutuna çevrilmez');
@@ -1729,13 +1749,15 @@ const runTests = async () => {
       assert.equal((await detail(closedWarning.id)).json.data.event.severity,'critical');
       await write();
       const fallSample = await write({fall_candidate:1});
-      const fallWarning = (await list('?event_type=fall')).events[0];
-      assert.equal(fallWarning.severity,'warning');
+      assert.equal((await list('?event_type=fall')).pagination.total,0,'v1.16: fall_candidate yalnızca saklanır, olay açmaz');
       const fallBody = {event_key:'EPISODE-FALL-1',event_type:'fall',detected_at:time(),activity_code:'rest',measurement_sample_id:fallSample.sample_id,description:'Telefon düşme tespiti'};
       const promoted = await phone(fallBody);
-      assert.equal(promoted.status,200,JSON.stringify(promoted.json));
-      assert.equal(promoted.json.data.event.id,fallWarning.id); assert.equal(promoted.json.data.event.severity,'critical');
+      assert.equal(promoted.status,201,JSON.stringify(promoted.json));
+      const fallWarning = promoted.json.data.event;
+      assert.equal(fallWarning.severity,'critical'); assert.ok(fallWarning.deadline_at);
       assert.equal(promoted.json.data.event.description,'Telefon düşme tespiti');
+      await write({fall_candidate:1});
+      assert.equal((await list('?event_type=fall')).pagination.total,1,'E,FALL ile aynı anda gelen aday bayrağı ikinci olay açmaz');
       const aliasBody = {...fallBody,event_key:'EPISODE-FALL-2'};
       assert.equal((await phone(aliasBody)).json.data.event.id,fallWarning.id);
       assert.equal((await phone({...fallBody,description:'Farklı veri'})).status,409);
@@ -1782,13 +1804,14 @@ const runTests = async () => {
       const followerEvents = await api(`/users/${U.id}/events`,{token:V.token});
       assert.ok(followerEvents.json.data.events.every(e=>e.profile_id===a),'eski uç başka profili sızdırmaz');
       const future = Date.now();
-      await write({sample_id:'FUTURE-WARN',measured_at:new Date(future+120000).toISOString(),fall_candidate:1},b);
-      const bFall = (await api(`/profiles/${b}/events?event_type=fall`,{token:U.token})).json.data.events[0];
+      assert.equal((await api(`/profiles/${b}/thresholds`,{method:'PUT',token:U.token,body:config})).status,200);
+      await write({sample_id:'FUTURE-WARN',measured_at:new Date(future+120000).toISOString(),heart_rate:110,level:1},b);
+      const bFall = (await api(`/profiles/${b}/events?event_type=high_heart_rate`,{token:U.token})).json.data.events[0];
       await write({sample_id:'FUTURE-OLDER-NORMAL',measured_at:new Date(future+60000).toISOString()},b);
       assert.equal((await detail(bFall.id)).json.data.event.condition_cleared_at,null,'farklı gelecek örnekleri kırpılıp eski normal kritik koşulu silemez');
-      await write({sample_id:'FUTURE-CRIT',measured_at:new Date(future+180000).toISOString(),fall_candidate:1,fall_detected:true},b);
+      await write({sample_id:'FUTURE-CRIT',measured_at:new Date(future+180000).toISOString(),heart_rate:145,level:2},b);
       assert.equal((await detail(bFall.id)).json.data.event.severity,'critical');
-      assert.equal((await api(`/profiles/${b}/events?event_type=fall`,{token:U.token})).json.data.pagination.total,1);
+      assert.equal((await api(`/profiles/${b}/events?event_type=high_heart_rate`,{token:U.token})).json.data.pagination.total,1);
       await api(`/profiles/${a}`,{method:'DELETE',token:U.token});
       assert.equal((await detail(next.id,V.token)).status,404);
       assert.equal((await detail(next.id)).status,200,'sahip silinmiş profil olay geçmişini korur');
@@ -1970,8 +1993,8 @@ const runTests = async () => {
       assert.equal((await api(`/me/notifications/${wr[0].id}/read`,{method:'PUT',token:F.token})).status,200);
       assert.equal((await api(`/me/notifications/${wr[0].id}/read`,{method:'PUT',token:F.token})).status,200,'okundu idempotent');
       await prefs(F,{...quiet,fall_enabled:false});
-      await measure({fall_candidate:1});const [[fall]]=await pool.execute("SELECT * FROM events WHERE user_id=? AND event_type='fall' ORDER BY id DESC LIMIT 1",[U.id]);assert.equal((await notifications(fall.id)).length,0,'kategori kapalıysa uyarı açık olsa da düşme push yok');
-      await prefs(F,quiet);await measure({fall_candidate:1,fall_detected:true});
+      await measure({fall_candidate:1});const [[noFall]]=await pool.execute("SELECT COUNT(*) n FROM events WHERE user_id=? AND event_type='fall'",[U.id]);assert.equal(Number(noFall.n),0,'v1.16: düşme adayı olay/bildirim üretmez');
+      await prefs(F,quiet);await measure({fall_candidate:1,fall_detected:true});const [[fall]]=await pool.execute("SELECT * FROM events WHERE user_id=? AND event_type='fall' ORDER BY id DESC LIMIT 1",[U.id]);
       const countdown=await notifications(fall.id);assert.equal(countdown.length,1);assert.equal(countdown[0].type,'fall');assert.equal(countdown[0].delivery_stage,'countdown');assert.equal(String(countdown[0].recipient_user_id),U.id);
       await pool.execute('UPDATE events SET created_at=UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,deadline_at=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE id=?',[fall.id]);
       await Promise.all([processExpiredPendingEvents(),processExpiredPendingEvents()]);
@@ -2509,6 +2532,106 @@ const runTests = async () => {
       hasField(await api(`/me/devices/${did}/events`, { method: 'POST', token: Q.token, body: { event_key: 'qa-fix-fall', event_type: 'fall', detected_at: new Date().toISOString(), activity_code: 'rest', measurement_sample_id: 'yok' } }), 'measurement_sample_id');
       hasField(await api('/me/access', { method: 'POST', token: Q.token, body: { viewer_id: Q.id } }), 'viewer_id');
       hasField(await api('/me/access', { method: 'POST', token: Q.token, body: { viewer_id: Q2.id, profile_ids: [] } }), 'profile_ids');
+    });
+
+    await check('v1.16 firmware v4: level opsiyonel + sunucu kalıcılığı, fall_candidate, ayrık E,FALL, 7 yuvalı ayar paketi', async () => {
+      const U = await register('Firmware Dört', 'fw4-owner@example.com');
+      const p = (await api('/profiles', { method: 'POST', token: U.token, body: { first_name: 'FW', last_name: 'Dört' } })).json.data.profile.id;
+      const d = (await api(`/profiles/${p}/devices`, { method: 'POST', token: U.token, body: { device_code: 'GB-FW4000000001', name: 'FW4' } })).json.data.device.id;
+      const cfgBody = { hr_critical_low_bpm: 50, hr_warning_low_bpm: 60, hr_warning_high_bpm: 100, hr_critical_high_bpm: 120, spo2_critical_low_percent: 91, spo2_warning_low_percent: 95, gsr_warning_delta_pct: 10, gsr_high_delta_pct: 20, is_enabled: true, activity_id: 255, fall_thresholds: { freefall_threshold_mps2: 8, impact_threshold_mps2: 13.5, still_std_threshold_mps2: 1.4, still_duration_ms: 10000 } };
+
+      // Eşik aralıkları firmware v4 validFall() ile aynı; activity_id 255 = genel yuva
+      const putCfg = await api(`/profiles/${p}/thresholds`, { method: 'PUT', token: U.token, body: cfgBody });
+      assert.equal(putCfg.status, 200, JSON.stringify(putCfg.json));
+      assert.equal(putCfg.json.data.activity_id, 255);
+      assert.equal(putCfg.json.data.activity_code, 'general');
+      assert.equal(putCfg.json.data.fall_thresholds.freefall_threshold_mps2, 8);
+      for (const bad of [{ freefall_threshold_mps2: 8.1 }, { impact_threshold_mps2: 9.9, freefall_threshold_mps2: 0.5 }, { impact_threshold_mps2: 13 }, { still_duration_ms: 299 }, { still_duration_ms: 10001 }]) {
+        const r = await api(`/profiles/${p}/thresholds`, { method: 'PUT', token: U.token, body: { ...cfgBody, fall_thresholds: { ...cfgBody.fall_thresholds, ...bad } } });
+        assert.equal(r.status, 422, JSON.stringify(bad));
+      }
+      assert.equal((await api(`/profiles/${p}/thresholds`, { method: 'PUT', token: U.token, body: { ...cfgBody, activity_id: 254 } })).status, 422);
+      assert.equal((await api(`/me/fall-thresholds/general?profile_id=${p}`, { token: U.token })).json.data.impact_threshold_mps2, 13.5);
+
+      const pkt = await api(`/profiles/${p}/device-config`, { token: U.token });
+      assert.equal(pkt.status, 200, JSON.stringify(pkt.json));
+      const version = pkt.json.data.config_version;
+      const cmds = pkt.json.data.ble_commands;
+      assert.equal(cmds[0], `BEGIN,${version}`);
+      assert.equal(cmds.at(-1), 'COMMIT');
+      assert.equal(cmds.filter((c) => c.startsWith('F1,')).length, 7);
+      assert.equal(cmds.filter((c) => c.startsWith('F2,')).length, 7);
+      assert.ok(cmds.includes('F1,255,8.0,13.5'));
+      assert.ok(cmds.includes('F2,255,1.4,10000'));
+      assert.ok(!cmds.some((c) => c.startsWith('ACT')), 'firmware v4 ACT komutunu kaldırdı');
+      // Aralık dışı eski kayıt: cihaza yazılamaz, alan adı ayrıntıda
+      await pool.execute("UPDATE profile_fall_thresholds SET impact_threshold_mps2 = 7 WHERE profile_id = ? AND activity_code = 'stairs'", [p]);
+      const stale = await api(`/profiles/${p}/device-config`, { token: U.token });
+      assert.equal(stale.status, 409);
+      assert.ok(stale.json.error.details.some((x) => x.field === 'fall_thresholds.stairs.impact_threshold_mps2'), JSON.stringify(stale.json));
+      await pool.execute("UPDATE profile_fall_thresholds SET impact_threshold_mps2 = 24 WHERE profile_id = ? AND activity_code = 'stairs'", [p]);
+      // 6-8 numaralı kodların cihazda yuvası yok: aralık dışı olsalar da paket üretilir
+      await pool.execute("UPDATE profile_fall_thresholds SET impact_threshold_mps2 = 7 WHERE profile_id = ? AND activity_code = 'safe_fall_test'", [p]);
+      assert.equal((await api(`/profiles/${p}/device-config`, { token: U.token })).status, 200);
+
+      // Ölçüm: level gönderilmez → severity_level null; önemi sunucu hesaplar
+      const base = Date.now() - 60000;
+      let n = 0;
+      const send = async (offsetMs, extra = {}) => {
+        const sid = `FW4-${++n}`;
+        const item = { sample_id: sid, measured_at: new Date(base + offsetMs).toISOString(), heart_rate: 78, spo2: 98, gsr_change: 5, fall_candidate: 0, ...extra };
+        const r = await api('/measurements/batch', { method: 'POST', token: U.token, body: { profile_id: p, device_id: d, measurements: [item] } });
+        assert.equal(r.json.data.saved_count, 1, JSON.stringify(r.json));
+        return sid;
+      };
+      const hrEvent = async () => (await api(`/profiles/${p}/events?event_type=high_heart_rate`, { token: U.token })).json.data.events[0];
+      const firstSid = await send(0, { heart_rate: 145 });
+      const [[row]] = await pool.execute('SELECT severity_level FROM measurements WHERE device_id = ? AND sample_id = ?', [d, firstSid]);
+      assert.equal(row.severity_level, null, 'gönderilmeyen level uydurulmaz');
+      await send(1000, { heart_rate: 146, level: null });
+      await send(2000, { heart_rate: 147 });
+      await send(4000, { heart_rate: 148 });
+      assert.equal((await hrEvent()).severity, 'warning', '4 sn kritik aralık henüz kritik değil');
+      await send(5000, { heart_rate: 149 });
+      const crit = await hrEvent();
+      assert.equal(crit.severity, 'critical', '5 sn kesintisiz kritik aralık → kritik');
+      assert.ok(crit.deadline_at);
+      assert.equal((await api(`/me/events/${crit.id}`, { method: 'PUT', token: U.token, body: { action: 'cancel' } })).status, 200);
+      await send(6000);
+      // Boşluk (>2,5 sn) ve geçersiz örnek diziyi böler
+      await send(10000, { heart_rate: 150 });
+      await send(13000, { heart_rate: 150 });
+      await send(15000, { heart_rate: null });
+      await send(16000, { heart_rate: 150 });
+      await send(18500, { heart_rate: 150 });
+      const afterGap = await hrEvent();
+      assert.notEqual(afterGap.id, crit.id);
+      assert.equal(afterGap.severity, 'warning', 'boşluk/geçersiz örnek kalıcılığı sıfırlar');
+      // Firmware level açıkça gönderirse onun kararı geçerlidir
+      await send(21000, { heart_rate: 150, level: 0 });
+      assert.equal((await hrEvent()).severity, 'warning', 'level 0 gönderildiyse sunucu kritikleştirmez');
+      assert.equal((await api('/measurements/batch', { method: 'POST', token: U.token, body: { profile_id: p, device_id: d, measurements: [{ sample_id: 'FW4-BAD', measured_at: new Date(base + 22000).toISOString(), heart_rate: 78, spo2: 98, gsr_change: 5, fall_candidate: 0, level: 3 }] } })).json.data.failed_count, 1);
+
+      // fall_candidate olay açmaz; E,FALL (telefon) daha yeni ölçümden sonra gelse de kabul edilir
+      const fallCount = async () => (await api(`/profiles/${p}/events?event_type=fall`, { token: U.token })).json.data.pagination.total;
+      await send(30000, { fall_candidate: 1 });
+      await send(31000, { fall_candidate: 1 });
+      assert.equal(await fallCount(), 0);
+      const phone = (body) => api(`/me/devices/${d}/events`, { method: 'POST', token: U.token, body: { event_type: 'fall', activity_code: 'rest', ...body } });
+      const delayed = await phone({ event_key: 'fw4-fall-1', detected_at: new Date(base + 29500).toISOString() });
+      assert.equal(delayed.status, 201, JSON.stringify(delayed.json));
+      assert.equal(delayed.json.data.event.severity, 'critical');
+      assert.equal((await phone({ event_key: 'fw4-fall-1-alias', detected_at: new Date(base + 29600).toISOString() })).json.data.event.id, delayed.json.data.event.id, 'açık düşme olayı birleşir');
+      // E,OK → pending düşme cancel; sonraki yeni düşme yeni alarm açar (aday penceresi sürerken bile)
+      assert.equal((await api(`/me/events/${delayed.json.data.event.id}`, { method: 'PUT', token: U.token, body: { action: 'cancel', resolution_reason: 'Bileklikten İYİYİM' } })).status, 200);
+      const second = await phone({ event_key: 'fw4-fall-2', detected_at: new Date(base + 32000).toISOString() });
+      assert.equal(second.status, 201);
+      assert.notEqual(second.json.data.event.id, delayed.json.data.event.id);
+      // SOS escalated: E,OK → resolve
+      const sos = await api(`/me/devices/${d}/events`, { method: 'POST', token: U.token, body: { event_key: 'fw4-sos', event_type: 'manual_sos', detected_at: new Date().toISOString(), activity_code: null } });
+      assert.equal(sos.status, 201, JSON.stringify(sos.json));
+      assert.equal((await api(`/me/events/${sos.json.data.event.id}`, { method: 'PUT', token: U.token, body: { action: 'cancel' } })).status, 409);
+      assert.equal((await api(`/me/events/${sos.json.data.event.id}`, { method: 'PUT', token: U.token, body: { action: 'resolve' } })).status, 200);
     });
 
     console.log(`\n🎉 TÜM TESTLER BAŞARIYLA GEÇTİ (${passed}/${passed})`);

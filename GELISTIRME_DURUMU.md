@@ -1,9 +1,9 @@
 # ÜLGEN Backend — Geliştirme durumu
 
-> **Son güncelleme:** 2026-12-04
-> **Kod:** v1.15.0 · **Şema:** `schema.sql` + `003`–`014` (27 tablo; 014 gerçek veritabanlarına henüz uygulanmadı) · **Testler:** 28/28 · **Sözleşme kontrolü:** 26/26 · **QA:** uç paketleri 629/629, diğer QA paketleri yük testi L5/L7 (geçmiş listesi performansı) dışında geçiyor
+> **Son güncelleme:** 2026-12-17
+> **Kod:** v1.16.0 · **Şema:** `schema.sql` + `003`–`015` (27 tablo; 014 ve 015 gerçek veritabanlarına henüz uygulanmadı) · **Testler:** 29/29 · **Sözleşme kontrolü:** 26/26 · **QA:** tüm paketler v1.16 kurallarıyla güncellendi ve geçiyor (yük testi L5/L7 hariç, §2 madde 10)
 >
-> Planlanan 12 adım ve QA turu (Adım 13) tamam. Öncelikli açık işler: 014'ün `setup_local.sh` ile uygulanması (§2 madde 9), push sağlayıcısı ve gerçek Android/iOS testleri (Adım 10). Diğerleri §2'de.
+> Adım 1–14 tamam. Öncelikli açık işler: 014 ve 015'in `setup_local.sh` ile uygulanması (§2 madde 9), FCM ile gerçek Android testleri (Adım 10). Diğerleri §2'de.
 
 Bu dosya projenin durumunu, kararları, açık işleri ve sürüm geçmişini tutar. Diğer dokümanlar:
 - [README.md](README.md): kurulum ve komutlar.
@@ -29,17 +29,17 @@ Bu dosya projenin durumunu, kararları, açık işleri ve sürüm geçmişini tu
 | 11 | Bileklik bağlantı durumu (BLE / aktarım ayrımı) | 1.13 | 012 | ✅ |
 | 12 | Hesap silme, uygulama sürümü, destek talepleri | 1.14 | 013 | ✅ |
 | 13 | QA turu (alt ajanlarla uç sözleşme testleri) ve düzeltmeler | 1.15 | 014 | ⚠️ Kod tamam; 014 gerçek `ulgen`/`ulgen_test`'e `setup_local.sh` ile uygulanmalı |
+| 14 | Firmware v4 uyumu (7 düşme yuvası, `general`/255, `level` opsiyonel, E paketleri) | 1.16 | 015 | ⚠️ Kod tamam; 015 yalnızca izole MySQL'de denendi |
 
-Her adımın kapanışında (Adım 13 hariç: 014 yalnızca izole MySQL'de denendi, gerçek veritabanlarına uygulanmayı bekliyor):
+Her adımın kapanışında (Adım 13 ve 14 hariç: 014 ve 015 yalnızca izole MySQL'de denendi, gerçek veritabanlarına uygulanmayı bekliyor):
 - yeni migration önce izole bir MySQL'de, sonra `setup_local.sh` ile gerçek `ulgen` ve `ulgen_test` veritabanlarına uygulandı (önce yedek alınarak);
 - testler yalnızca `ulgen_test` üzerinde çalıştırıldı.
 
 ## 2. Açık işler
 
-1. **Push sağlayıcısı (Adım 10):**
-   - Sağlayıcı (ör. FCM/APNs) seçilmedi.
-   - Adaptör `src/workers/push.worker.js` içindeki kayıt defterine bağlanmalı, ardından `ENABLE_PUSH_WORKER=true` yapılmalı.
-   - Ardından gerçek cihazlarda §3'teki kontrol listesi uygulanmalı.
+1. **Push (Adım 10):**
+   - FCM taşıyıcısı eklendi (`src/push/fcm.transport.js`, `GOOGLE_APPLICATION_CREDENTIALS` varsa `src/server.js` bağlar). Yalnızca Android hedefleniyor.
+   - `ENABLE_PUSH_WORKER=true` ile gerçek Android cihazda §3'teki kontrol listesi uygulanmalı.
 2. **E-posta sağlayıcısı:** Yok. Geliştirmede kodlar sunucu günlüğüne yazılıyor (`src/services/mail.service.js`).
 3. **Hız sınırlama:** Şu uçlar için IP veya hesap bazlı sınır gerekli:
    - `/auth/login`, `/auth/forgot-password`, `/auth/verify-email/resend`;
@@ -48,10 +48,11 @@ Her adımın kapanışında (Adım 13 hariç: 014 yalnızca izole MySQL'de denen
 
    Destek talebinde yalnızca hesap başına günlük 20 sınırı var.
 4. **Uçtan uca test:** ESP32 → BLE → Flutter → API zinciri gerçek donanımla hiç denenmedi.
-5. **Firmware işleri:**
-   - tekil cihaz kimliği yayını (şu an tüm bileklikler `GuardianBand` adıyla yayın yapıyor);
-   - BLE bonding;
-   - "ölçüm yetersiz" için ayrı `level` kodu.
+5. **Firmware işleri (v4 ile büyük ölçüde çözüldü):**
+   - BLE bonding (Just Works, şifreli, tek kayıtlı telefon) ve kalıcı E paketi kuyruğu + ACK firmware v4'te var.
+   - `level` M paketinden kaldırıldı; backend v1.16'da opsiyonel, kalıcılık kuralıyla değerlendirir.
+   - Cihaz kimliği: yayın adı hâlâ herkes için `GuardianBand`; Android'de `device_code` = `GB-` + BLE adresi (endpoint.md §3.4). Firmware'e seri numarası okuma karakteristiği eklenmesi önerilir.
+   - Aktivite yuvası 6–8 (`soft_surface_drop`, `sudden_direction_change`, `safe_fall_test`) firmware'de yok; bu kodların eşikleri saklanır ama cihaz paketine girmez.
 6. **Yönetim uçları yok:**
    - Destek talebi durumu ve `app_versions` şimdilik SQL ile güncelleniyor.
    - İleride bir yönetici rolü ve uçları gerekebilir.
@@ -60,7 +61,7 @@ Her adımın kapanışında (Adım 13 hariç: 014 yalnızca izole MySQL'de denen
    - beklenmedik BLE kesintisi için push;
    - takipçinin bağlantı geçmişini görmesi;
    - giriş yapamayan kullanıcı için kimliksiz destek talebi.
-9. **Migration 014'ü uygulama:** `bash database/setup_local.sh` (root şifresi gerekir; yedek alır). Uygulanana kadar kod çalışır, yalnızca `last_seen_at` saniyeye yuvarlanır ve `sample_id` aksan duyarsız kalır.
+9. **Migration 014 ve 015'i uygulama:** `bash database/setup_local.sh` (root şifresi gerekir; yedek alır). 014 uygulanmazsa `last_seen_at` saniyeye yuvarlanır ve `sample_id` aksan duyarsız kalır. **015 uygulanmadan v1.16 kodu çalıştırılmamalı:** `general` satırları ve CHECK'ler yoktur, cihaz paketi 409 verebilir.
 10. **Performans (QA L5/L7, kısmen çözüldü):** 300 bin ölçümlü bileklikte "son ölçüm", "son geçerli değerler" ve özet 0,5–3,4 sn'den birkaç ms'ye indi (sabit profil/bileklik kimliğiyle indeks ters taraması, `measurement.service.js` `newestRow`). Açık kalan: geçmiş listesinde `COUNT(*)` toplamı ve çok bileklikli kullanıcı kapsamı (ilk sayfa ~560 ms, profil kapsamı ~200 ms). Çözüm seçenekleri: `measurements.user_id` + `(user_id, measured_at)` indeksi (migration) veya toplamı yaklaşık/önbellekli vermek. QA L5/L7 bu yüzden kırmızıdır.
 11. **Güvenlik notu:** MySQL root/sudo şifresi sohbette paylaşıldı; değiştirilmesi önerildi. Şifre hiçbir dosyaya yazılmadı.
 
@@ -110,7 +111,7 @@ Kaynaklar: [Android bildirim kanalları](https://developer.android.com/develop/u
 - **Güncel cihaz:** Linux, proje `/home/yakup/Desktop/yakup/dersler/IOT/Proje/vita_band_backend`, MySQL 8.0.46, Node 20.
   - Önceki cihazlar: macOS (MySQL 9.4) ve başka bir Linux.
 - **Diğer projeler:**
-  - ESP32 firmware: `~/Documents/PlatformIO/Projects/esp32_project/src/main.cpp` (Wi-Fi yok, yalnızca BLE).
+  - ESP32 firmware: `~/Documents/PlatformIO/Projects/esp32_project/src/main.cpp` (Wi-Fi yok, yalnızca BLE). Aynı dosyanın kopyası depoda `Firmware/main.cpp` (v4, "v4-ble-eslesme").
   - Flutter uygulaması bu depoda değil.
 - **Veritabanları:** `ulgen` (uygulama) ve `ulgen_test` (testler; her test çalışmasında boşaltılır). Uygulama hesabı `ulgen_app`, bilgileri `.env` içinde.
 - **Yedekler:** `~/ulgen_yedek/` (`setup_local.sh` her migration'dan önce otomatik alır). Bu cihazdaki son yedekler:
@@ -125,7 +126,7 @@ Kaynaklar: [Android bildirim kanalları](https://developer.android.com/develop/u
   ```
 
   Sonra `schema.sql` ve `003…` dosyaları uygulanır, `ulgen_app` kullanıcısı açılır ve testler `DB_PORT=3307 DB_NAME=<ad>_test …` ile çalıştırılır.
-  - QA paketleri (`tests/qa/`) bu örneği bekler: `127.0.0.1:3307`, root soketi `QA_MYSQL_SOCKET` (varsayılan `/tmp/claude-1000/u3307.sock`), uygulama kullanıcısı `ulgen_app` / `QA_DB_PASSWORD` (varsayılan `testpass`, yalnızca bu atılabilir örnek için). `bash tests/qa/reset-db.sh qa_<alan>_test` veritabanını `schema.sql` + `003`–`014` ile kurar; 3306'ya bağlanmayı reddeder.
+  - QA paketleri (`tests/qa/`) bu örneği bekler: `127.0.0.1:3307`, root soketi `QA_MYSQL_SOCKET` (varsayılan `/tmp/claude-1000/u3307.sock`), uygulama kullanıcısı `ulgen_app` / `QA_DB_PASSWORD` (varsayılan `testpass`, yalnızca bu atılabilir örnek için). `bash tests/qa/reset-db.sh qa_<alan>_test` veritabanını `schema.sql` + `003`–`015` ile kurar; 3306'ya bağlanmayı reddeder.
   - Socket yolu 107 karakteri aşmamalıdır.
   - İş bitince veri dizini silinir.
 - **Cihazlar arası aktarım (2026-12-03):**
@@ -230,10 +231,21 @@ Kaynaklar: [Android bildirim kanalları](https://developer.android.com/develop/u
 - Migration 014: `devices.last_seen_at` `DATETIME(3)`; `measurements.sample_id`, `users.email`, `device_transfers.to_email` `utf8mb4_0900_as_ci`.
 - Doküman: şifre sınırı 72 bayt; genel sayfalama kuralı (sınıra çekme, taşan sayfa 400); §1 `/profiles` yetki satırı §14 ile uyumlu; başkasının kişi/token/bildirim kaydı 403; `platform` büyük/küçük harf duyarsız, `+build` 1–9 rakam.
 
+**14 — Firmware v4 uyumu (v1.16):**
+- Kaynak: firmware v4 (`Firmware/main.cpp`). Protokol değiştirilmedi; backend firmware'e uyarlandı.
+- Düşme eşikleri: firmware 7 yuva taşır (ACT 0–5 ve 255 = genel). Yeni kod `general` (migration 015 CHECK'leri genişletir, mevcut her kullanıcı/profil için varsayılan `general` satırı ekler; eski satırlara dokunmaz). Liste 10 satır.
+- Varsayılanlar ve aralıklar firmware'le aynı: freefall 5.5 (0.5–8), impact aktiviteye göre 18–24 (10–60, impact > freefall+5), std 1.4 (0.1–5), quiet 5000 ms (300–10000).
+- Cihaz paketi: `BEGIN,<v>`, HR, O2, GS, 7×F1, 7×F2, `COMMIT` (ACT komutu yok). Paket seçili aktiviteden bağımsızdır; geçersiz satır 409 (`fall_thresholds.<kod>.<alan>`).
+- Aktiviteyi cihaz algılar: heartbeat/CFG_OK aktiviteyi değiştirmez, sync onayı yalnızca `config_version`'a bağlı. Profil `activity_id` 0–8 veya 255.
+- Ölçüm: `level` opsiyonel. `level` yoksa kritik eşik aşımı ≥5 sn kesintisiz (paket arası ≤2,5 sn) sürerse critical, yoksa warning. `fall_candidate` yalnızca saklanır, olay açmaz; düşme olayı `E,FALL` → `POST …/events` ile gelir.
+- Olay: telefon `activity_code` opsiyonel (255 → null). Telefonun fall ve manual_sos bildirimleri ayrıktır: gecikmeli (kuyruktan gelen) E,FALL daha yeni gözleme rağmen açılır; kapatılan fall olayından sonra yeni düşme yeni olay açar.
+- Migration 015 izole MySQL'de mevcut veriyle denendi: yalnız `general` satırları eklendi, eski satırlar ve sürümler değişmedi.
+
 ## 7. Sürüm geçmişi (API)
 
 | Sürüm | Değişiklik |
 |---|---|
+| 1.16 | Firmware v4 uyumu: `general` düşme yuvası (015), 7 yuvalı BLE paketi (ACT yok), yeni eşik aralıkları ve varsayılanlar, `level` opsiyonel + 5 sn kalıcılık kuralı, `fall_candidate` olay açmaz, telefon olayında `activity_code` opsiyonel, telefon fall ayrık olay, sync aktiviteden bağımsız |
 | 1.15 | QA düzeltmeleri: surrogate şifre çökmesi (DoS) kapatıldı; JWT claim'leri zorunlu, canlıda `JWT_SECRET` zorunlu; >72 bayt şifre 401; e-posta aksan duyarlı (014); deadlock yeniden deneme; 422 yanıtlarında her zaman `details`; giriş eksik alan 422; `phone_number` E.164; ölçüm geçmişinde tarih/sayfa doğrulaması; `last_seen_at` milisaniye, `sample_id` aksan duyarlı (014); karakter sayımı kod noktası; dizi gövde 400 |
 | 1.14 | `DELETE /users/me` ve kişisel veri politikası; `GET /app/version` ve `X-App-*` sürüm kontrolü (426); `POST/GET /support/tickets`; yeni hata kodları `APP_UPDATE_REQUIRED` (426) ve `TOO_MANY_REQUESTS` (429) |
 | 1.13 | `POST/GET /me/devices/:id/status`, `GET /me/devices/:id/connection-events`; cihaz nesnelerine `connection` eklendi; heartbeat `last_status_at` alanını tazeler |

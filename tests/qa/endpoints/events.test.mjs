@@ -252,14 +252,14 @@ T('§7.1 aynı dönemde tek açık olay: farklı event_key ile ikinci fall 200 d
   assert.equal(s2.json.data.event.id, s.id);
 });
 
-T('§7.1/§7.4 kapanan olay: fall aynı koşul sürerken yeniden açılmaz (aynı kapalı olay döner); manual_sos kapatılınca yeni anahtarla yeni olay (201)', async () => {
+T('§7.1/§7.4 kapanan olay: telefon fall ayrık olaydır, kapatıldıktan sonra yeni anahtarla yeni olay (201); manual_sos kapatılınca da yeni anahtarla yeni olay (201)', async () => {
   const u = await ownerWithDevice();
   const f = await fallEvent(u);
   ok(await putEvent(u, f.id, { action: 'cancel' }), 200);
   const again = await postEvent(u, evBody());
-  ok(again, 200);
-  assert.equal(again.json.data.event.id, f.id);
-  assert.equal(again.json.data.event.status, 'cancelled');
+  ok(again, 201);
+  assert.notEqual(again.json.data.event.id, f.id);
+  assert.equal(again.json.data.event.status, 'pending');
   const s = await sosEvent(u);
   ok(await putEvent(u, s.id, { action: 'resolve' }), 200);
   const s2 = await postEvent(u, evBody({ event_type: 'manual_sos', activity_code: 'rest' }));
@@ -268,10 +268,13 @@ T('§7.1/§7.4 kapanan olay: fall aynı koşul sürerken yeniden açılmaz (ayn�
   assert.equal(s2.json.data.event.status, 'escalated');
 });
 
-T('§7.1/§7.2 telefon bildirimi: daha yeni gözlem varsa eski zamanlı yeni anahtarlı fall 409', async () => {
-  const u = await ownerWithDevice();
-  await fallEvent(u, { detected_at: iso(-1000) });
-  fail(await postEvent(u, evBody({ detected_at: iso(-60000) })), 409);
+T('§7.1/§7.2 telefon fall ayrıktır: daha yeni gözlem olsa da eski zamanlı yeni anahtarlı fall 201 açılır (409 değil)', async () => {
+  const u = await ownerWithDevice(); await enable(u);
+  await meas(u, { fall_candidate: true, heart_rate_bpm: 110, measured_at: iso(-1000) });
+  const r = await postEvent(u, evBody({ detected_at: iso(-60000) }));
+  ok(r, 201);
+  assert.equal(r.json.data.event.event_type, 'fall');
+  assert.equal(r.json.data.event.severity, 'critical');
 });
 
 T('§7.1 safe_fall_test: fall ve manual_sos is_test=true; kabul edilmiş takipçiye bildirim yok', async () => {
@@ -334,11 +337,15 @@ T('§7.1/§13 validasyon: detected_at (eksik, biçim, geçersiz takvim, >5 dk il
   assert.equal(r.json.data.event.detected_at, `${off.toISOString().slice(0, 19)}.000Z`);
 });
 
-T('§7.1/§2.3 validasyon: activity_code (eksik, listede olmayan, sayısal) -> 422 field=activity_code; 9 kodun hepsi kabul', async () => {
+T('§7.1/§2.3 validasyon: activity_code opsiyonel (eksik/null -> 201, activity_code null); listede olmayan/sayısal -> 422 field=activity_code; 9 kodun hepsi kabul', async () => {
   const u = await ownerWithDevice();
   const b = evBody(); delete b.activity_code;
-  fail(await postEvent(u, b), 422, 'VALIDATION_ERROR', 'activity_code');
-  for (const v of ['running', 8, '', null, 'REST']) fail(await postEvent(u, evBody({ activity_code: v })), 422, 'VALIDATION_ERROR', 'activity_code');
+  const miss = await postEvent(u, b);
+  ok(miss, 201); assert.equal(miss.json.data.event.activity_code, null);
+  const u0 = await ownerWithDevice();
+  const nul = await postEvent(u0, evBody({ activity_code: null }));
+  ok(nul, 201); assert.equal(nul.json.data.event.activity_code, null);
+  for (const v of ['running', 8, '', 'REST']) fail(await postEvent(u, evBody({ activity_code: v })), 422, 'VALIDATION_ERROR', 'activity_code');
   for (const a of ['rest', 'slow_walk', 'fast_walk', 'sit_stand', 'carry_swing', 'stairs', 'soft_surface_drop', 'sudden_direction_change', 'safe_fall_test']) {
     const x = await ownerWithDevice();
     const r = await postEvent(x, evBody({ activity_code: a }));
@@ -390,7 +397,7 @@ T('§12 bozuk JSON gövde -> 400 BAD_REQUEST; boş gövde -> 422', async () => {
   const r = await api(`/me/devices/${u.deviceId}/events`, { method: 'POST', token: u.token, body: {} });
   fail(r, 422, 'VALIDATION_ERROR', 'event_key');
   const fields = r.json.error.details.map((d) => d.field).sort();
-  assert.deepEqual(fields, ['activity_code', 'detected_at', 'event_key', 'event_type']);
+  assert.deepEqual(fields, ['detected_at', 'event_key', 'event_type']);
   for (const d of r.json.error.details) assert.ok(typeof d.reason === 'string');
 });
 
@@ -454,25 +461,25 @@ T('§7.2 geçersiz sensör (null/valid=false) olay açmaz; is_enabled=false fizy
   const d = await ownerWithDevice(); await enable(d, { is_enabled: false });
   await meas(d, { heart_rate_bpm: 150, severity_level: 2 });
   assert.equal((await eventsOf(d)).length, 0);
-  await meas(d, { fall_candidate: true, measured_at: iso(-500) });
+  await meas(d, { fall_candidate: true, measured_at: iso(-1000) });
+  assert.equal((await eventsOf(d)).length, 0, 'fall_candidate olay açmaz');
+  await meas(d, { fall_detected: true, measured_at: iso(-500) });
   const ev = await eventsOf(d);
-  assert.equal(ev.length, 1); assert.equal(ev[0].event_type, 'fall'); assert.equal(ev[0].severity, 'warning');
+  assert.equal(ev.length, 1); assert.equal(ev[0].event_type, 'fall'); assert.equal(ev[0].severity, 'critical');
 });
 
-T('§7.2 fall: fall_candidate warning; fall_detected critical + geri sayım; uyarı->kritik aynı olay kimliği, anahtar/bağ korunur, last_detected_at ilerler', async () => {
+T('§7.2 fall: fall_candidate olay açmaz; fall_detected critical + geri sayım açar; candidate sonrası detected aynı koşulu temiz açar', async () => {
   const u = await ownerWithDevice(); await enable(u);
-  const s1 = await meas(u, { fall_candidate: true, measured_at: iso(-5000) });
+  await meas(u, { fall_candidate: true, measured_at: iso(-5000) });
   let ev = await eventsOf(u);
-  assert.equal(ev.length, 1); assert.equal(ev[0].severity, 'warning'); assert.equal(ev[0].deadline_at, null);
-  const first = ev[0];
+  assert.equal(ev.length, 0, 'fall_candidate olay açmaz (warning yok)');
   const s2 = await meas(u, { fall_candidate: true, fall_detected: true, measured_at: iso(-2000) });
   ev = await eventsOf(u);
   assert.equal(ev.length, 1);
   const e = ev[0];
-  assert.equal(e.id, first.id); assert.equal(e.severity, 'critical'); assert.equal(e.status, 'pending'); assert.equal(e.countdown_seconds, 30);
+  assert.equal(e.event_type, 'fall'); assert.equal(e.severity, 'critical'); assert.equal(e.status, 'pending'); assert.equal(e.countdown_seconds, 30);
   assert.ok(e.deadline_at && new Date(e.deadline_at) > new Date());
-  assert.equal(e.event_key, first.event_key); assert.equal(e.measurement_id, first.measurement_id);
-  assert.equal(e.last_detected_at, s2.measured_at); assert.equal(e.detected_at, s1.measured_at);
+  assert.equal(e.detected_at, s2.measured_at);
   assert.equal(e.description, 'Kritik: Olası düşme algılandı.');
 });
 
@@ -1153,11 +1160,11 @@ T('§11 countdown yalnız sahibe; warning olayı varsayılan tercihle bildirim �
   assert.equal((await myNotes(f)).length, 0);
 });
 
-T('§11 düşme uyarısı hem fall hem warning tercihi gerektirir', async () => {
-  const mk = async (p) => { const u = await ownerWithDevice(); await enable(u); await prefs(u, { ...PREF_DEFAULTS, ...p }); await meas(u, { fall_candidate: true }); return myNotes(u); };
-  assert.equal((await mk({ warning_enabled: true, fall_enabled: true })).length, 1);
-  assert.equal((await mk({ warning_enabled: true, fall_enabled: false })).length, 0);
-  assert.equal((await mk({ warning_enabled: false, fall_enabled: true })).length, 0);
+T('§11 fall_candidate olay/bildirim üretmez (v1.16); warning bildirimi (high_heart_rate) warning_enabled tercihine bağlıdır', async () => {
+  const mk = async (p, m) => { const u = await ownerWithDevice(); await enable(u); await prefs(u, { ...PREF_DEFAULTS, ...p }); await meas(u, m); return myNotes(u); };
+  assert.equal((await mk({ warning_enabled: true, fall_enabled: true }, { fall_candidate: true })).length, 0);
+  assert.equal((await mk({ warning_enabled: true }, { heart_rate_bpm: 110 })).length, 1);
+  assert.equal((await mk({ warning_enabled: false }, { heart_rate_bpm: 110 })).length, 0);
 });
 
 T('§11.3 tercihler: tür kapalıysa bildirim üretilmez (push_enabled/sos_enabled/fall_enabled/critical_enabled), sahip ve takipçi ayrı tercih', async () => {

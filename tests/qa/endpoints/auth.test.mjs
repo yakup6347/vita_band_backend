@@ -52,12 +52,12 @@ t('register: rol varsayılanı monitored; follower kabul; role değişkeni dış
     errEnv(await reg({ full_name: 'x', email: em(), password: PASSWORD, role }), 422, 'VALIDATION_ERROR', 'role');
   }
 });
-t('register: monitored için varsayılan eşikler (1 fizyolojik is_enabled=false + 9 düşme eşiği), follower için yok', async () => {
+t('register: monitored için varsayılan eşikler (1 fizyolojik is_enabled=false + 10 düşme eşiği), follower için yok', async () => {
   const m = await mk(); const f = await mk({ role: 'follower' });
   const th = await sql('SELECT * FROM thresholds WHERE user_id=?', [m.id]);
   assert.equal(th.length, 1);
   const ft = await sql('SELECT * FROM fall_thresholds WHERE user_id=?', [m.id]);
-  assert.equal(ft.length, 9, 'her aktivite için bir düşme eşiği');
+  assert.equal(ft.length, 10, 'her aktivite için bir düşme eşiği');
   assert.equal(Number(th[0].is_enabled), 0, 'fizyolojik eşik is_enabled=false');
   assert.equal((await sql('SELECT 1 FROM thresholds WHERE user_id=?', [f.id])).length, 0);
   assert.equal((await sql('SELECT 1 FROM fall_thresholds WHERE user_id=?', [f.id])).length, 0);
@@ -631,11 +631,11 @@ t('DELETE /users/me: eski uygulama sürümüyle de çalışır (§17.2 muaf)', w
 }));
 
 // ============================================================ /health
-t('GET /health: 200 şekil, kimlik gerekmez, ISO zaman, sürüm 1.15.0', async () => {
+t('GET /health: 200 şekil, kimlik gerekmez, ISO zaman, sürüm 1.16.0', async () => {
   const r = await api('/health');
   const d = okEnv(r, 200, 'Servis sağlıklı.');
   shape(d, { status: 'str', project: 'str', version: 'str', timestamp: 'iso' }, 'data');
-  assert.equal(d.status, 'ok'); assert.equal(d.version, '1.15.0');
+  assert.equal(d.status, 'ok'); assert.equal(d.version, '1.16.0');
   assert.ok(Math.abs(Date.now() - Date.parse(d.timestamp)) < 5000);
 });
 t('GET /health: eski sürüm başlığı olsa da 200 (muaf); geçersiz başlık da 200', withPolicy(async () => {

@@ -55,7 +55,7 @@ app.get('/', (_req, res) => {
       documentation: '/api-docs',
       openapi_json: '/api-docs.json',
       health: '/api/v1/health',
-      version: '1.15.0',
+      version: '1.16.0',
     },
     'ÜLGEN IoT Backend API Servisi Çalışıyor.'
   );

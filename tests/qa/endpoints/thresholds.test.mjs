@@ -3,11 +3,27 @@
 //   QA_DB=qa_ep_thresh_test node tests/qa/endpoints/thresholds.test.mjs
 import { runSuite } from '../harness.mjs';
 import {
-  assert, api, register, ownerWithDevice, pool, ACTS, ISO, IDS, THR_KEYS, FALL_KEYS, PROFILE_KEYS, SYNC_KEYS, DEV_CFG_KEYS,
+  assert, api, register, ownerWithDevice, pool, ACTS, ISO, IDS, THR_KEYS, FALL_KEYS, PROFILE_KEYS,
   DEFAULT_PHYS, DEFAULT_FALL, sameKeys, ok, err, fieldsOf, phys, profileBody, newProfile, newDevice, pair, viewerWith,
   getProfile, putProfile, devCfg, syncReq, ready, finish, q,
 } from './thresholds.helpers.mjs';
 
+// v1.16 (firmware v4): düşme yuvaları 10 kod (9 aktivite + 'general' = firmware 255), device-config ACT'siz 7 yuvalı F1/F2 paketi
+const SYNC_KEYS = ['device_id', 'profile_id', 'sync_id', 'config_version', 'status', 'expires_at', 'confirmed_at', 'updated_at'];
+const DEV_CFG_KEYS = ['config_version', 'ble_commands'];
+const FALL_CODES = [...ACTS, 'general'];
+const SLOTS = [[0, 'rest'], [1, 'slow_walk'], [2, 'fast_walk'], [3, 'sit_stand'], [4, 'carry_swing'], [5, 'stairs'], [255, 'general']];
+const FW_IMPACT = { rest: 18, slow_walk: 20, fast_walk: 24, sit_stand: 20, carry_swing: 20, stairs: 24 };
+const defFall = (code) => ({ freefall_threshold_mps2: 5.5, impact_threshold_mps2: FW_IMPACT[code] ?? 20, still_std_threshold_mps2: 1.4, still_duration_ms: 5000 });
+const mps = (x) => (Number.isInteger(x) ? x.toFixed(1) : String(x));
+// Beklenen BLE paketi: over = { kod: {alan: değer} } ile yuva değerleri ezilir
+const pkt = (v, over = {}, o = {}) => {
+  const f = (c) => ({ ...defFall(c), ...(over[c] || {}) });
+  return [`BEGIN,${v}`, o.hr ?? 'HR,50,60,100,120', o.o2 ?? 'O2,91,95', o.gs ?? 'GS,10,20',
+    ...SLOTS.map(([id, c]) => `F1,${id},${mps(f(c).freefall_threshold_mps2)},${mps(f(c).impact_threshold_mps2)}`),
+    ...SLOTS.map(([id, c]) => `F2,${id},${mps(f(c).still_std_threshold_mps2)},${f(c).still_duration_ms}`),
+    'COMMIT'];
+};
 const cases = [];
 const T = (t, f) => cases.push([t, f]);
 const BAD_TOKENS = [undefined, 'garbage', 'a.b.c', 'Bearer'];
@@ -44,11 +60,11 @@ const checkProfile = (d, pid, over = {}) => {
 const checkCfg = (d, keys = DEV_CFG_KEYS) => {
   sameKeys(d, keys, 'device-config');
   assert.ok(Array.isArray(d.ble_commands));
-  assert.equal(d.ble_commands.length, 8);
-  assert.equal(d.ble_commands[0], 'BEGIN');
-  assert.equal(d.ble_commands[1], `ACT,${d.activity_id}`);
-  assert.equal(d.ble_commands[7], 'COMMIT');
-  assert.equal(d.activity_id, ACTS.indexOf(d.activity_code));
+  assert.equal(d.ble_commands.length, 19); // BEGIN, HR, O2, GS, 7 F1, 7 F2, COMMIT
+  assert.equal(d.ble_commands[0], `BEGIN,${d.config_version}`);
+  assert.equal(d.ble_commands[18], 'COMMIT');
+  assert.ok(!d.ble_commands.some((c) => c.startsWith('ACT')), 'ACT komutu yok');
+  assert.ok(!('activity_id' in d) && !('activity_code' in d));
 };
 const owner1 = async () => { const u = await register(); return u; };
 const ver = async (u, pid) => (await getProfile(u, pid)).json.data.config_version;
@@ -167,19 +183,19 @@ T('PUT /me/thresholds: bozuk JSON -> 400 BAD_REQUEST', async () => {
 });
 
 // ---------------- Düşme eşikleri (/me) ----------------
-T('GET /me/fall-thresholds: 200, config_version + 9 aktivite (ACT sırası), varsayılan 3/18/1.4/1000, öğede config_version yok', async () => {
+T('GET /me/fall-thresholds: 200, config_version + 10 yuva (9 aktivite + general), firmware varsayılanları 5.5/impact(kod)/1.4/5000, öğede config_version yok', async () => {
   const u = await owner1();
   const r = await api('/me/fall-thresholds', { token: u.token });
   const d = ok(r);
   assert.equal(r.json.message, 'Düşme eşikleri getirildi.');
   sameKeys(d, ['config_version', 'fall_thresholds']);
   assert.equal(d.config_version, 1);
-  assert.deepEqual(d.fall_thresholds.map((f) => f.activity_code), ACTS);
-  for (const f of d.fall_thresholds) checkFall(f, false, DEFAULT_FALL);
+  assert.deepEqual(d.fall_thresholds.map((f) => f.activity_code), FALL_CODES);
+  for (const f of d.fall_thresholds) checkFall(f, false, defFall(f.activity_code));
 });
-T('GET /me/fall-thresholds/:code: 9 kodun hepsi §6.4 yapısı (config_version dahil)', async () => {
+T('GET /me/fall-thresholds/:code: 10 kodun hepsi (general dahil) §6.4 yapısı (config_version dahil)', async () => {
   const u = await owner1();
-  for (const c of ACTS) { const d = ok(await api(`/me/fall-thresholds/${c}`, { token: u.token })); checkFall(d, true, { ...DEFAULT_FALL, activity_code: c, config_version: 1 }); }
+  for (const c of FALL_CODES) { const d = ok(await api(`/me/fall-thresholds/${c}`, { token: u.token })); checkFall(d, true, { ...defFall(c), activity_code: c, config_version: 1 }); }
 });
 T('GET/PUT /me/fall-thresholds/:code: bilinmeyen kod -> 404 NOT_FOUND ("1", "REST", "unknown")', async () => {
   const u = await owner1();
@@ -198,7 +214,7 @@ T('PUT /me/fall-thresholds/:code: §6.4 yanıtı, yalnız o aktivite değişir, 
   checkFall(d, true, { ...body, activity_code: 'slow_walk', config_version: 2 });
   const l = ok(await api('/me/fall-thresholds', { token: u.token }));
   assert.equal(l.config_version, 2);
-  for (const f of l.fall_thresholds) checkFall(f, false, f.activity_code === 'slow_walk' ? body : DEFAULT_FALL);
+  for (const f of l.fall_thresholds) checkFall(f, false, f.activity_code === 'slow_walk' ? body : defFall(f.activity_code));
   ok(await api('/me/fall-thresholds/stairs', { method: 'PUT', token: u.token, body }));
   assert.equal(ok(await api('/me/thresholds', { token: u.token })).config_version, 3);
 });
@@ -214,14 +230,16 @@ T('GET /me/fall-thresholds/:code (profilli hesap): config_version güncel tek sa
 });
 const FALL_BAD = [
   ['freefall 0.49', { freefall_threshold_mps2: 0.49 }, 'freefall_threshold_mps2'],
-  ['freefall 5.01', { freefall_threshold_mps2: 5.01 }, 'freefall_threshold_mps2'],
-  ['impact 4.99', { impact_threshold_mps2: 4.99 }, 'impact_threshold_mps2'],
+  ['freefall 8.01', { freefall_threshold_mps2: 8.01, impact_threshold_mps2: 60 }, 'freefall_threshold_mps2'],
+  ['impact 9.99', { impact_threshold_mps2: 9.99 }, 'impact_threshold_mps2'],
   ['impact 60.01', { impact_threshold_mps2: 60.01 }, 'impact_threshold_mps2'],
   ['impact == freefall (5/5)', { freefall_threshold_mps2: 5, impact_threshold_mps2: 5 }, 'impact_threshold_mps2'],
+  ['impact == freefall+5 (5/10, kesin büyük olmalı)', { freefall_threshold_mps2: 5, impact_threshold_mps2: 10 }, 'impact_threshold_mps2'],
+  ['impact < freefall+5 (8/12.9)', { freefall_threshold_mps2: 8, impact_threshold_mps2: 12.9 }, 'impact_threshold_mps2'],
   ['still_std 0.09', { still_std_threshold_mps2: 0.09 }, 'still_std_threshold_mps2'],
   ['still_std 5.01', { still_std_threshold_mps2: 5.01 }, 'still_std_threshold_mps2'],
   ['quiet 299', { still_duration_ms: 299 }, 'still_duration_ms'],
-  ['quiet 5001', { still_duration_ms: 5001 }, 'still_duration_ms'],
+  ['quiet 10001', { still_duration_ms: 10001 }, 'still_duration_ms'],
   ['quiet 1000.5 (tamsayı değil)', { still_duration_ms: 1000.5 }, 'still_duration_ms'],
   ['freefall string', { freefall_threshold_mps2: '3' }, 'freefall_threshold_mps2'],
   ['quiet null', { still_duration_ms: null }, 'still_duration_ms'],
@@ -240,20 +258,21 @@ T('PUT /me/fall-thresholds/:code: aralık/sıralama/tür ihlalleri -> 422; eksik
   }
   assert.equal(ok(await api('/me/fall-thresholds', { token: u.token })).config_version, 1);
 });
-T('PUT /me/fall-thresholds/:code: sınırlar geçerli (0.5/5.0, 5.0/60.0, 0.1/5.0, 300/5000)', async () => {
+T('PUT /me/fall-thresholds/:code: sınırlar geçerli (freefall 0.5-8, impact 10-60 ve > freefall+5, still_std 0.1-5, quiet 300-10000), general dahil', async () => {
   const u = await owner1();
-  checkFall(ok(await api('/me/fall-thresholds/rest', { method: 'PUT', token: u.token, body: { freefall_threshold_mps2: 0.5, impact_threshold_mps2: 5.0, still_std_threshold_mps2: 0.1, still_duration_ms: 300 } })), true, { freefall_threshold_mps2: 0.5, impact_threshold_mps2: 5, still_std_threshold_mps2: 0.1, still_duration_ms: 300 });
-  checkFall(ok(await api('/me/fall-thresholds/rest', { method: 'PUT', token: u.token, body: { freefall_threshold_mps2: 4.99, impact_threshold_mps2: 60, still_std_threshold_mps2: 5, still_duration_ms: 5000 } })), true, { impact_threshold_mps2: 60, still_duration_ms: 5000 });
+  checkFall(ok(await api('/me/fall-thresholds/rest', { method: 'PUT', token: u.token, body: { freefall_threshold_mps2: 0.5, impact_threshold_mps2: 10.0, still_std_threshold_mps2: 0.1, still_duration_ms: 300 } })), true, { freefall_threshold_mps2: 0.5, impact_threshold_mps2: 10, still_std_threshold_mps2: 0.1, still_duration_ms: 300 });
+  checkFall(ok(await api('/me/fall-thresholds/rest', { method: 'PUT', token: u.token, body: { freefall_threshold_mps2: 8, impact_threshold_mps2: 60, still_std_threshold_mps2: 5, still_duration_ms: 10000 } })), true, { freefall_threshold_mps2: 8, impact_threshold_mps2: 60, still_std_threshold_mps2: 5, still_duration_ms: 10000 });
+  checkFall(ok(await api('/me/fall-thresholds/general', { method: 'PUT', token: u.token, body: { freefall_threshold_mps2: 4.99, impact_threshold_mps2: 10, still_std_threshold_mps2: 5, still_duration_ms: 10000 } })), true, { activity_code: 'general', freefall_threshold_mps2: 4.99, impact_threshold_mps2: 10 });
 });
 
 // ---------------- GET /me/device-config/:code ----------------
-T('GET /me/device-config/:code: §6.5 yapısı, 9 aktivite için ACT/ble_commands tam eşleşme (varsayılan)', async () => {
+T('GET /me/device-config/:code: §6.5 yapısı, ACT yok; her kod (general dahil) için aynı tam paket (BEGIN,v + HR/O2/GS + 7 F1 + 7 F2 + COMMIT)', async () => {
   const u = await owner1();
-  for (const [i, c] of ACTS.entries()) {
+  for (const c of FALL_CODES) {
     const r = await api(`/me/device-config/${c}`, { token: u.token });
     const d = ok(r);
     checkCfg(d);
-    assert.deepEqual(d, { activity_code: c, activity_id: i, config_version: 1, ble_commands: ['BEGIN', `ACT,${i}`, 'HR,50,60,100,120', 'O2,91,95', 'GS,10,20', 'F1,3.0,18.0', 'F2,1.4,1000', 'COMMIT'] });
+    assert.deepEqual(d, { config_version: 1, ble_commands: pkt(1) });
   }
 });
 T('GET /me/device-config/:code: mesaj "Cihaz ayarı hazırlandı." (§6.5)', async () => {
@@ -267,8 +286,11 @@ T('GET /me/device-config: PUT sonrası fizyolojik + o aktivitenin düşme eşikl
   ok(await api('/me/fall-thresholds/slow_walk', { method: 'PUT', token: u.token, body: { ...DEFAULT_FALL, impact_threshold_mps2: 20 } })); // v3
   ok(await api('/me/fall-thresholds/slow_walk', { method: 'PUT', token: u.token, body: { ...DEFAULT_FALL, impact_threshold_mps2: 20 } })); // v4
   const d = ok(await api('/me/device-config/slow_walk', { token: u.token }));
-  assert.deepEqual(d, { activity_code: 'slow_walk', activity_id: 1, config_version: 4, ble_commands: ['BEGIN', 'ACT,1', 'HR,50,60,100,120', 'O2,91,95', 'GS,10,20', 'F1,3.0,20.0', 'F2,1.4,1000', 'COMMIT'] });
-  assert.ok(ok(await api('/me/device-config/rest', { token: u.token })).ble_commands.includes('F1,3.0,18.0'), 'diğer aktivite etkilenmez');
+  const exp = { config_version: 4, ble_commands: pkt(4, { slow_walk: { freefall_threshold_mps2: 3, impact_threshold_mps2: 20, still_duration_ms: 1000 } }) };
+  assert.deepEqual(d, exp);
+  assert.ok(d.ble_commands.includes('F1,1,3.0,20.0') && d.ble_commands.includes('F2,1,1.4,1000'));
+  assert.ok(d.ble_commands.includes('F1,0,5.5,18.0'), 'diğer yuvalar varsayılan kalır');
+  assert.deepEqual(ok(await api('/me/device-config/rest', { token: u.token })), exp, 'paket yol kodundan bağımsız');
   assert.equal(ok(await api('/me/thresholds', { token: u.token })).config_version, 4, 'GET sürümü artırmaz');
 });
 T('GET /me/device-config: ondalıklı değerler BLE biçimi (F1,2.5,20.25 / F2,1.45,1234; tamsayı mps2 -> ".0")', async () => {
@@ -276,10 +298,10 @@ T('GET /me/device-config: ondalıklı değerler BLE biçimi (F1,2.5,20.25 / F2,1
   ok(await api('/me/thresholds', { method: 'PUT', token: u.token, body: phys({ hr_critical_low_bpm: 45, hr_warning_low_bpm: 55, hr_warning_high_bpm: 105, hr_critical_high_bpm: 125, spo2_critical_low_percent: 89, spo2_warning_low_percent: 94, gsr_warning_delta_pct: 8, gsr_high_delta_pct: 30 }) }));
   ok(await api('/me/fall-thresholds/stairs', { method: 'PUT', token: u.token, body: { freefall_threshold_mps2: 2.5, impact_threshold_mps2: 20.25, still_std_threshold_mps2: 1.45, still_duration_ms: 1234 } }));
   const d = ok(await api('/me/device-config/stairs', { token: u.token }));
-  assert.deepEqual(d.ble_commands, ['BEGIN', 'ACT,5', 'HR,45,55,105,125', 'O2,89,94', 'GS,8,30', 'F1,2.5,20.25', 'F2,1.45,1234', 'COMMIT']);
+  assert.deepEqual(d.ble_commands, pkt(3, { stairs: { freefall_threshold_mps2: 2.5, impact_threshold_mps2: 20.25, still_std_threshold_mps2: 1.45, still_duration_ms: 1234 } }, { hr: 'HR,45,55,105,125', o2: 'O2,89,94', gs: 'GS,8,30' }));
   ok(await api('/me/fall-thresholds/stairs', { method: 'PUT', token: u.token, body: { freefall_threshold_mps2: 3, impact_threshold_mps2: 25, still_std_threshold_mps2: 2, still_duration_ms: 1000 } }));
-  assert.ok(ok(await api('/me/device-config/stairs', { token: u.token })).ble_commands.includes('F1,3.0,25.0'));
-  assert.ok(ok(await api('/me/device-config/stairs', { token: u.token })).ble_commands.includes('F2,2.0,1000'));
+  assert.ok(ok(await api('/me/device-config/stairs', { token: u.token })).ble_commands.includes('F1,5,3.0,25.0'));
+  assert.ok(ok(await api('/me/device-config/stairs', { token: u.token })).ble_commands.includes('F2,5,2.0,1000'));
 });
 
 // ---------------- Legacy + profil birlikteliği (§6 geriye uyum, §16.1) ----------------
@@ -294,8 +316,8 @@ T('Legacy çok profil: profile_id yoksa 409 CONFLICT (tüm /me eşik GET/PUT), p
   assert.equal(ok(await api(`/me/thresholds?profile_id=${p2}`, { token: u.token })).config_version, 1);
   assert.equal(ok(await getProfile(u, u.profileId)).hr_critical_low_bpm, 40);
   ok(await api(`/me/fall-thresholds/rest?profile_id=${p2}`, { method: 'PUT', token: u.token, body: { ...DEFAULT_FALL, impact_threshold_mps2: 30 } }));
-  assert.ok(ok(await api(`/me/device-config/rest?profile_id=${p2}`, { token: u.token })).ble_commands.includes('F1,3.0,30.0'));
-  assert.ok(ok(await api(`/me/device-config/rest?profile_id=${u.profileId}`, { token: u.token })).ble_commands.includes('F1,3.0,18.0'));
+  assert.ok(ok(await api(`/me/device-config/rest?profile_id=${p2}`, { token: u.token })).ble_commands.includes('F1,0,3.0,30.0'));
+  assert.ok(ok(await api(`/me/device-config/rest?profile_id=${u.profileId}`, { token: u.token })).ble_commands.includes('F1,0,5.5,18.0'));
 });
 T('Legacy profile_id: geçersiz -> 400, başkasının/olmayan -> 404', async () => {
   const u = await ownerWithDevice(); const o = await ownerWithDevice();
@@ -372,7 +394,7 @@ T('GET /profiles/:id/thresholds: §16.1 anahtar kümesi, varsayılanlar (rest, s
   const d = ok(r);
   assert.equal(r.json.message, 'Profil eşikleri getirildi.');
   checkProfile(d, u.profileId, { ...DEFAULT_PHYS, is_enabled: false, config_version: 1, activity_id: 0, activity_code: 'rest', sync: null, config_up_to_date: false, user_id: u.id });
-  checkFall(d.fall_thresholds, false, { ...DEFAULT_FALL, activity_code: 'rest' });
+  checkFall(d.fall_thresholds, false, { ...defFall('rest'), activity_code: 'rest' });
 });
 T('GET /profiles/:id/thresholds: profil cihazsız da 200; config_up_to_date false', async () => {
   const u = await owner1(); const pid = await newProfile(u);
@@ -411,19 +433,22 @@ T('PUT /profiles/:id/thresholds: GET ile aynı yapı, config_version +1, sync nu
   const g = ok(await getProfile(u, u.profileId));
   assert.deepEqual({ ...g, updated_at: 0, fall_thresholds: { ...g.fall_thresholds, updated_at: 0 } }, { ...d, updated_at: 0, fall_thresholds: { ...d.fall_thresholds, updated_at: 0 } });
 });
-T('PUT /profiles/:id/thresholds: yalnız seçilen aktivite satırı güncellenir, diğer 8 satır korunur; sürüm profil başına bağımsız', async () => {
+T('PUT /profiles/:id/thresholds: yalnız seçilen aktivite satırı güncellenir, diğer 9 satır (general dahil) korunur; sürüm profil başına bağımsız', async () => {
   const u = await ownerWithDevice(); const p2 = await newProfile(u, 'B');
   ok(await putProfile(u, u.profileId, profileBody({ activity_id: 6, fall: { impact_threshold_mps2: 33 } })));
   const rows = await q('SELECT activity_code, impact_threshold_mps2 i FROM profile_fall_thresholds WHERE profile_id = ?', [u.profileId]);
-  assert.equal(rows.length, 9);
-  for (const r of rows) assert.equal(Number(r.i), r.activity_code === 'soft_surface_drop' ? 33 : 18, r.activity_code);
+  assert.equal(rows.length, 10);
+  for (const r of rows) assert.equal(Number(r.i), r.activity_code === 'soft_surface_drop' ? 33 : defFall(r.activity_code).impact_threshold_mps2, r.activity_code);
   assert.equal((await ver(u, p2)), 1);
   assert.equal((await ver(u, u.profileId)), 2);
   const sel = ok(await getProfile(u, u.profileId));
   assert.equal(sel.activity_code, 'soft_surface_drop');
-  // aktivite değişince önceki aktivite eşiği korunur ve device-config'te görünür
+  // soft_surface_drop'un firmware yuvası yoktur: değeri satırda saklanır ama pakette görünmez
   ok(await putProfile(u, u.profileId, profileBody({ activity_id: 1 })));
-  assert.ok(ok(await api(`/me/device-config/soft_surface_drop?profile_id=${u.profileId}`, { token: u.token })).ble_commands.includes('F1,3.0,33.0'));
+  assert.ok(!ok(await api(`/me/device-config/soft_surface_drop?profile_id=${u.profileId}`, { token: u.token })).ble_commands.some((c) => c.endsWith(',33.0')));
+  // yuvası olan aktivitede (stairs=5) değer pakette F1,5 olarak görünür; başka aktiviteye geçince korunur
+  ok(await putProfile(u, u.profileId, profileBody({ activity_id: 5, fall: { impact_threshold_mps2: 33 } })));
+  assert.ok(ok(await api(`/me/device-config/stairs?profile_id=${u.profileId}`, { token: u.token })).ble_commands.includes('F1,5,3.0,33.0'));
 });
 T('PUT /profiles/:id/thresholds: eski sync kaydı silinir (sync null, config_up_to_date false), cihaz uygulanmış sürümü onay sayılmaz', async () => {
   const u = await ownerWithDevice();
@@ -466,12 +491,16 @@ T('PUT /profiles/:id/thresholds: yuvarlama sonrası eşitlenen sınırlar 422 (f
   const u = await ownerWithDevice();
   err(await putProfile(u, u.profileId, profileBody({ hr_critical_low_bpm: 59.996, hr_warning_low_bpm: 60 })), 422, 'VALIDATION_ERROR');
   err(await putProfile(u, u.profileId, profileBody({ spo2_critical_low_percent: 99.996, spo2_warning_low_percent: 100 })), 422, 'VALIDATION_ERROR');
-  err(await putProfile(u, u.profileId, profileBody({ fall: { freefall_threshold_mps2: 5, impact_threshold_mps2: 5.00004 } })), 422, 'VALIDATION_ERROR');
+  err(await putProfile(u, u.profileId, profileBody({ fall: { freefall_threshold_mps2: 5, impact_threshold_mps2: 10.00004 } })), 422, 'VALIDATION_ERROR');
   assert.equal(await ver(u, u.profileId), 1);
 });
-T('PUT /profiles/:id/thresholds: activity_id 0..8 hepsi geçerli, activity_code eşleşir', async () => {
+T('PUT /profiles/:id/thresholds: activity_id 0..8 ve 255 (general) geçerli, activity_code eşleşir; 9/254/256 -> 422', async () => {
   const u = await ownerWithDevice();
   for (let i = 0; i < 9; i++) { const d = ok(await putProfile(u, u.profileId, profileBody({ activity_id: i }))); assert.equal(d.activity_id, i); assert.equal(d.activity_code, ACTS[i]); assert.equal(d.config_version, i + 2); }
+  const g = ok(await putProfile(u, u.profileId, profileBody({ activity_id: 255 })));
+  assert.equal(g.activity_id, 255); assert.equal(g.activity_code, 'general'); assert.equal(g.config_version, 11);
+  assert.equal(ok(await getProfile(u, u.profileId)).activity_id, 255);
+  for (const a of [9, 254, 256]) err(await putProfile(u, u.profileId, profileBody({ activity_id: a })), 422, 'VALIDATION_ERROR');
 });
 T('PUT /profiles/:id/thresholds yetki: follower (kabullü) 403, başka monitored 404, silinmiş 404, geçersiz id 400, bozuk JSON 400', async () => {
   const o = await ownerWithDevice(); const v = await viewerWith(o, o.profileId); const x = await register();
@@ -485,19 +514,19 @@ T('PUT /profiles/:id/thresholds yetki: follower (kabullü) 403, başka monitored
 });
 
 // ---------------- GET /profiles/:id/device-config ----------------
-T('GET /profiles/:id/device-config: §16.2 yapısı ve tam BLE paketi (varsayılan)', async () => {
+T('GET /profiles/:id/device-config: §16.2 yapısı (profile_id, config_version, ble_commands; ACT/activity yok) ve tam BLE paketi (varsayılan)', async () => {
   const u = await ownerWithDevice();
   const r = await devCfg(u, u.profileId);
   const d = ok(r);
   assert.equal(r.json.message, 'Profil cihaz ayarları getirildi.');
   checkCfg(d, [...DEV_CFG_KEYS, 'profile_id']);
-  assert.deepEqual(d, { profile_id: u.profileId, activity_code: 'rest', activity_id: 0, config_version: 1, ble_commands: ['BEGIN', 'ACT,0', 'HR,50,60,100,120', 'O2,91,95', 'GS,10,20', 'F1,3.0,18.0', 'F2,1.4,1000', 'COMMIT'] });
+  assert.deepEqual(d, { profile_id: u.profileId, config_version: 1, ble_commands: pkt(1) });
 });
-T('GET /profiles/:id/device-config: PUT sonrası seçili aktivite + eşikler + sürüm birleşir; onay/sync oluşturmaz', async () => {
+T('GET /profiles/:id/device-config: PUT sonrası eşikler + seçili aktivitenin yuvası + sürüm birleşir; onay/sync oluşturmaz', async () => {
   const u = await ownerWithDevice();
   ok(await putProfile(u, u.profileId, profileBody({ activity_id: 3, hr_critical_low_bpm: 45, hr_warning_low_bpm: 55, hr_warning_high_bpm: 115, hr_critical_high_bpm: 135, spo2_critical_low_percent: 85, spo2_warning_low_percent: 92, gsr_warning_delta_pct: 7, gsr_high_delta_pct: 70, fall: { freefall_threshold_mps2: 1.5, impact_threshold_mps2: 25.5, still_std_threshold_mps2: 0.8, still_duration_ms: 2500 } })));
   const d = ok(await devCfg(u, u.profileId));
-  assert.deepEqual(d, { profile_id: u.profileId, activity_code: 'sit_stand', activity_id: 3, config_version: 2, ble_commands: ['BEGIN', 'ACT,3', 'HR,45,55,115,135', 'O2,85,92', 'GS,7,70', 'F1,1.5,25.5', 'F2,0.8,2500', 'COMMIT'] });
+  assert.deepEqual(d, { profile_id: u.profileId, config_version: 2, ble_commands: pkt(2, { sit_stand: { freefall_threshold_mps2: 1.5, impact_threshold_mps2: 25.5, still_std_threshold_mps2: 0.8, still_duration_ms: 2500 } }, { hr: 'HR,45,55,115,135', o2: 'O2,85,92', gs: 'GS,7,70' }) });
   const g = ok(await getProfile(u, u.profileId));
   assert.equal(g.sync, null); assert.equal(g.config_up_to_date, false);
   assert.equal((await dev(u)).applied_config_version, null);
@@ -529,22 +558,22 @@ T('SYNC READY: 200, mesaj, §16.3 yapısı, sync_id 32 hex, 5 dk, onaysız, ciha
   sameKeys(d, ['sync', 'config_up_to_date']);
   sameKeys(d.sync, SYNC_KEYS);
   assert.match(d.sync.sync_id, /^[a-f0-9]{32}$/);
-  assert.deepEqual({ ...d.sync, sync_id: 0, expires_at: 0, updated_at: 0 }, { device_id: u.deviceId, profile_id: u.profileId, sync_id: 0, config_version: 1, activity_id: 0, status: 'CFG_READY', expires_at: 0, confirmed_at: null, updated_at: 0 });
+  assert.deepEqual({ ...d.sync, sync_id: 0, expires_at: 0, updated_at: 0 }, { device_id: u.deviceId, profile_id: u.profileId, sync_id: 0, config_version: 1, status: 'CFG_READY', expires_at: 0, confirmed_at: null, updated_at: 0 });
   assert.match(d.sync.expires_at, ISO); assert.match(d.sync.updated_at, ISO);
   const dt = new Date(d.sync.expires_at) - Date.now(); assert.ok(dt > 4.5 * 60000 && dt <= 300000 + 2000, String(dt));
   assert.equal(d.config_up_to_date, false);
   const dv = await dev(u); assert.equal(dv.applied_config_version, null); assert.equal(dv.active_activity_code, null);
   const g = ok(await getProfile(u, u.profileId)); assert.deepEqual(g.sync, d.sync); assert.equal(g.config_up_to_date, false);
 });
-T('SYNC READY->OK: config_up_to_date true, confirmed_at ISO, cihaz applied_config_version/active_activity_code güncellenir; GET sync aynı', async () => {
+T('SYNC READY->OK: config_up_to_date true, confirmed_at ISO, sync nesnesinde activity_id yok, cihaz applied_config_version güncellenir ama active_activity_code değişmez; GET sync aynı', async () => {
   const u = await ownerWithDevice();
   ok(await putProfile(u, u.profileId, profileBody({ activity_id: 5 })));
   const rd = ok(await ready(u, 2));
   const d = ok(await finish(u, 'CFG_OK', rd.sync.sync_id, 2));
   sameKeys(d, ['sync', 'config_up_to_date']); sameKeys(d.sync, SYNC_KEYS);
   assert.equal(d.config_up_to_date, true); assert.equal(d.sync.status, 'CFG_OK'); assert.match(d.sync.confirmed_at, ISO);
-  assert.equal(d.sync.sync_id, rd.sync.sync_id); assert.equal(d.sync.activity_id, 5);
-  const dv = await dev(u); assert.equal(dv.applied_config_version, 2); assert.equal(dv.active_activity_code, 'stairs');
+  assert.equal(d.sync.sync_id, rd.sync.sync_id); assert.ok(!('activity_id' in d.sync));
+  const dv = await dev(u); assert.equal(dv.applied_config_version, 2); assert.equal(dv.active_activity_code, null, 'CFG_OK active_activity_code yazmaz');
   const g = ok(await getProfile(u, u.profileId)); assert.deepEqual(g.sync, d.sync); assert.equal(g.config_up_to_date, true);
 });
 T('SYNC READY->ERR: başarı değil; applied değişmez; confirmed_at null; ERR->OK ve OK->ERR 409; yeni READY gerekir; aynı sonuç idempotent', async () => {
@@ -635,7 +664,7 @@ T('SYNC: ayırma/pasifleştirme/taşıma eski denemeyi geçersizleştirir, uygul
   ok(await api(`/me/devices/${u.deviceId}`, { method: 'DELETE', token: u.token }));
   assert.equal(ok(await getProfile(u, u.profileId)).config_up_to_date, false, 'aktif cihaz yok -> false');
 });
-T('SYNC/heartbeat: heartbeat onay üretmez; aynı aktivite onayı korur; farklı/null aktivite onayı siler; eski aktiviteye dönüş diriltmez', async () => {
+T('SYNC/heartbeat: heartbeat onay üretmez; aynı/farklı/null aktivite bildirimi onayı silmez (config_up_to_date yalnız sürüme bağlı)', async () => {
   const u = await ownerWithDevice();
   const hb = (b) => api(`/me/devices/${u.deviceId}/heartbeat`, { method: 'POST', token: u.token, body: b });
   ok(await hb({ active_activity_code: 'rest', applied_config_version: 1 }));
@@ -643,12 +672,11 @@ T('SYNC/heartbeat: heartbeat onay üretmez; aynı aktivite onayı korur; farklı
   await confirm(u, 1);
   assert.equal(ok(await hb({ active_activity_code: 'rest' })).config_up_to_date, true);
   assert.equal(ok(await hb({ battery_level: null })).config_up_to_date, true, 'gönderilmeyen alan değişiklik değil');
-  assert.equal(ok(await hb({ active_activity_code: 'stairs' })).config_up_to_date, false);
-  assert.equal(ok(await hb({ active_activity_code: 'rest' })).config_up_to_date, false);
-  assert.equal(ok(await getProfile(u, u.profileId)).config_up_to_date, false);
-  await confirm(u, 1);
-  assert.equal(ok(await hb({ active_activity_code: null })).config_up_to_date, false);
-  assert.equal(ok(await hb({ active_activity_code: 'rest' })).config_up_to_date, false);
+  assert.equal(ok(await hb({ active_activity_code: 'stairs' })).config_up_to_date, true, 'farklı aktivite onayı silmez');
+  assert.equal(ok(await hb({ active_activity_code: 'rest' })).config_up_to_date, true);
+  assert.equal(ok(await getProfile(u, u.profileId)).config_up_to_date, true);
+  assert.equal(ok(await hb({ active_activity_code: null })).config_up_to_date, true, 'null aktivite onayı silmez');
+  assert.equal(ok(await getProfile(u, u.profileId)).config_up_to_date, true);
 });
 T('SYNC: OK sonrası profil eşik PUT -> sync null, config_up_to_date false; eski sync_id 409; yeni sürümle yeniden READY/OK döngüsü', async () => {
   const u = await ownerWithDevice();
@@ -656,8 +684,8 @@ T('SYNC: OK sonrası profil eşik PUT -> sync null, config_up_to_date false; esk
   ok(await putProfile(u, u.profileId, profileBody({ activity_id: 2 })));
   err(await finish(u, 'CFG_OK', a.sync.sync_id, 2), 409, 'CONFLICT');
   assert.equal(ok(await getProfile(u, u.profileId)).sync, null);
-  const o = await confirm(u, 2); assert.equal(o.config_up_to_date, true); assert.equal(o.sync.activity_id, 2);
-  assert.equal((await dev(u)).active_activity_code, 'fast_walk');
+  const o = await confirm(u, 2); assert.equal(o.config_up_to_date, true); assert.ok(!('activity_id' in o.sync));
+  assert.equal((await dev(u)).active_activity_code, null, 'CFG_OK active_activity_code yazmaz');
   // legacy PUT de sync'i siler
   ok(await api('/me/thresholds', { method: 'PUT', token: u.token, body: phys() }));
   assert.equal(ok(await getProfile(u, u.profileId)).sync, null);

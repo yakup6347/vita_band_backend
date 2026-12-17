@@ -1,5 +1,5 @@
 # ÜLGEN API SÖZLEŞMESİ
-**Versiyon:** 1.15
+**Versiyon:** 1.16
 **Backend:** Node.js – Express, saf JavaScript (ES Modules), mysql2
 **Mobil uygulama:** Flutter
 **Bileklik:** ESP32-WROOM-32 (MPU6050, MAX30102, analog GSR) – yalnızca BLE
@@ -102,88 +102,119 @@ Kullanıcı kimliği hiçbir yazma işleminde URL'den veya gövdeden alınmaz; t
 
 ## 2. BLE → API eşlemesi
 
-Bu bölüm ESP32 firmware'i (`esp32_project/src/main.cpp`) ile Flutter ve backend arasındaki ortak sözleşmedir.
+Bu bölüm ESP32 firmware'i ile Flutter ve backend arasındaki ortak sözleşmedir. Kaynak: `esp32_project/src/main.cpp`, **firmware v4** ("2026-12-16 v4-ble-eslesme"). v1.16 öncesindeki sözleşme (`hr,spo2,gsr,fall,level` paketi, `ACT` komutu, düz `SOS` metni) bu firmware'le geçersizdir.
 
-### 2.1. BLE servisi
+### 2.1. BLE servisi ve bağlantı
 
 | Karakteristik | UUID | Yön | İçerik |
 |---|---|---|---|
-| Veri | `6e400003-b5a3-f393-e0a9-e50e24dcca9e` | Cihaz → telefon (notify) | Telemetri CSV'si veya `SOS` |
-| Ayar | `6e400002-b5a3-f393-e0a9-e50e24dcca9e` | Telefon → cihaz (write) | Ayar komutları (2.4) |
-| Durum | `6e400004-b5a3-f393-e0a9-e50e24dcca9e` | Cihaz → telefon (notify) | `CFG_READY`, `CFG_OK`, `CFG_ERR,<sebep>`, `GSR_CAL_STARTED` |
+| Servis | `6e400001-b5a3-f393-e0a9-e50e24dcca9e` | — | Yayında ilan edilir |
+| Veri | `6e400003-b5a3-f393-e0a9-e50e24dcca9e` | Cihaz → telefon (notify) | `M,…` ölçüm, `E,…` olay, `D,…` tanı paketleri |
+| Ayar | `6e400002-b5a3-f393-e0a9-e50e24dcca9e` | Telefon → cihaz (write) | Ayar ve `ACK` komutları (2.4, 2.5) |
+| Durum | `6e400004-b5a3-f393-e0a9-e50e24dcca9e` | Cihaz → telefon (notify) | `CFG_READY,<sürüm>`, `CFG_OK,<sürüm>`, `CFG_ERR,<sebep>`, `GSR_CAL_STARTED`, `BOOT,<sebep>,<çalışma_sn>` |
 
-### 2.2. Telemetri paketi → ölçüm JSON'u
+- Bluetooth açılışta **kapalıdır**; bileklikteki BLE düğmesine (GPIO26) kısa basış açar/kapatır. SOS basıldığında Bluetooth otomatik açılır.
+- Bağlantı **şifrelidir** (LE Secure Connections, Just Works, kalıcı eşleşme). İlk eşleşen telefon kaydedilir; sonra yalnızca o telefon kabul edilir. BLE düğmesine 10 sn basılı tutmak kayıtlı telefonu siler. 15 sn içinde şifrelenmeyen bağlantı koparılır.
+- Telefon bağlanınca **MTU 185** istemeli (olay paketleri 20 bayttan uzundur) ve veri ile durum karakteristiklerine abone olmalıdır. Cihaz abonelikten 1,5 sn sonra veri gönderir.
+- Yayın adı tüm bilekliklerde `GuardianBand`'dir; tekil kimlik yayınlanmaz. Android'de `device_code` olarak bilekliğin BLE adresi kullanılır (3.4).
 
-Cihaz bağlıyken saniyede bir şu paketi gönderir:
+### 2.2. Ölçüm paketi (`M`) → ölçüm JSON'u
+
+Cihaz bağlıyken saniyede bir gönderir:
 
 ```text
-hr,spo2,gsrDelta,fall,level      örnek: 78,98,12,0,0
+M,<hr>,<spo2>,<gsrDelta>,<fall>,<act>      örnek: M,78,98,12,0,1
 ```
 
-| BLE alanı | Değer | API alanı | Dönüşüm |
+| BLE alanı | Değer | API alanı (`POST /measurements/batch`, 4.4) | Dönüşüm |
 |---|---|---|---|
-| `hr` | Tamsayı BPM, geçersizse `-1` | `heart_rate_bpm`, `heart_rate_valid` | `-1` → `null` + `false` |
-| `spo2` | Tamsayı %, geçersizse `-1` | `spo2_percent`, `spo2_valid` | `-1` → `null` + `false` |
-| `gsrDelta` | Kişisel baz seviyesine göre **mutlak** değişim %, 0–999; baz hazır değilse `-1` | `gsr_change_pct`, `gsr_baseline_valid` | `-1` → `null` + `false` |
-| `fall` | `0` / `1` (düşme adayı) | `fall_candidate` | `1` → `true` |
-| `level` | `0` / `1` / `2` | `severity_level` | Doğrudan |
-| — | Telefonun seçip cihaza yazdığı aktivite | `activity_code` | 2.3 tablosu |
-| — | Telefonun cihaza en son başarıyla (`CFG_OK`) yazdığı ayar sürümü | `config_version` | Bölüm 6 |
+| `hr` | Tamsayı BPM, geçersizse `-1` | `heart_rate` | `-1` → `null` |
+| `spo2` | Tamsayı %, geçersizse `-1` | `spo2` | `-1` → `null` |
+| `gsrDelta` | Kişisel baza göre **mutlak** değişim %, 0–999; baz hazır değilse `-1` | `gsr_change` | `-1` → `null` |
+| `fall` | `0` / `1` | `fall_candidate` | Doğrudan |
+| `act` | Cihazın algıladığı aktivite 0–5, emin değilse `255` | `activity_code` | 2.3 tablosu; `255` → `null` |
 | — | Telefonun paketi aldığı an | `measured_at` | Bölüm 13 |
 | — | Telefonun ürettiği UUID | `sample_id` | Bölüm 4 |
+| — | Cihazın en son `CFG_OK` verdiği ayar sürümü | `config_version` | 2.4; bilinmiyorsa `null` |
 
 **Önemli notlar**
-- `severity_level`:
-  - `0` = normal aralık **veya ölçüm yetersiz**. İkisini ayırmak için `heart_rate_valid` ve `spo2_valid`'e bakılır.
-  - `1` = uyarı adayı (nabız/SpO₂ uyarı aralığında ya da GSR değişimi uyarı eşiğinin üzerinde).
-  - `2` = kritik aday (nabız veya SpO₂ kritik aralıkta **en az 5 sn** kaldı).
-- `gsr_change_pct` bir stres skoru değildir ve değişimin yönünü (artış/azalış) taşımaz.
-- `fall=1` cihazda **8 saniye** boyunca 1 kalır, yani ardışık ~8 paket `true` taşır. Olay yalnızca **yükselen kenarda** (`false → true`) bir kez oluşturulur (bölüm 7.1).
-- BLE paketinde zaman damgası, ham GSR, pil seviyesi, takılı olma (temas) bilgisi ve RMSSD yoktur. Bu alanlar API'de gönderilmez veya `null` kalır.
+- Paket **`level` taşımaz.** Fizyolojik önemi sunucu profil eşikleriyle hesaplar (7.2). `level` gönderilmez.
+- `fall=1`, cihaz düşmeyi doğruladıktan sonra **8 saniye** boyunca 1 kalır. Düşme olayı aynı anda `E,FALL` paketiyle ayrıca gelir (2.5). Ölçümdeki `fall_candidate` yalnızca saklanır, olay açmaz.
+- `gsr_change` bir stres skoru değildir ve değişimin yönünü taşımaz.
+- Pakette zaman damgası, ham GSR, pil, temas bilgisi ve RMSSD yoktur; bu alanlar gönderilmez veya `null` kalır.
 
-### 2.3. Aktivite kodları (ACT)
+### 2.3. Aktivite kodları
 
-ACT, cihazın kendisinin yaptığı bir hareket tespiti değildir. Kullanıcının uygulamada seçtiği ve cihaza yazılan aktivite/test modudur. Cihaz o modun düşme eşiklerini kullanır.
+Firmware v4 aktiviteyi ivmeölçer/jiroskop verisinden **kendisi sınıflandırır** ve o sınıfın düşme eşiklerini kullanır. Telefon aktivite seçmez; `ACT` komutu kaldırılmıştır.
 
-| ACT | `activity_code` | Açıklama | Not |
+| BLE `act` | `activity_code` | Açıklama | Cihazda düşme yuvası |
 |---|---|---|---|
-| 0 | `rest` | Dinlenme | Varsayılan |
-| 1 | `slow_walk` | Yavaş yürüme | |
-| 2 | `fast_walk` | Hızlı yürüme | |
-| 3 | `sit_stand` | Otur-kalk | |
-| 4 | `carry_swing` | Elde taşıma / sallama | |
-| 5 | `stairs` | Merdiven | |
-| 6 | `soft_surface_drop` | Yumuşak zemine bırakma | Test senaryosu |
-| 7 | `sudden_direction_change` | Ani yön değişimi | |
-| 8 | `safe_fall_test` | Güvenli düşme denemesi | **Test modu:** olaylar `is_test = true` olur, acil kişilere bildirim gitmez |
+| 0 | `rest` | Dinlenme | Var |
+| 1 | `slow_walk` | Yavaş yürüme | Var |
+| 2 | `fast_walk` | Hızlı yürüme | Var |
+| 3 | `sit_stand` | Otur-kalk | Var |
+| 4 | `carry_swing` | Kol sallama / elde taşıma | Var |
+| 5 | `stairs` | Merdiven | Var |
+| 255 | ölçüm/olayda `null`; eşiklerde `general` | Belirsiz (sınıflandırıcı emin değil) | Var (genel yuva) |
+| — | `soft_surface_drop` | Yumuşak zemine bırakma (test senaryosu) | Yok |
+| — | `sudden_direction_change` | Ani yön değişimi | Yok |
+| — | `safe_fall_test` | Güvenli düşme denemesi | Yok |
 
-API her zaman metin kodu (`slow_walk`) kullanır. Sayısal ACT yalnızca BLE'de kullanılır. Listede olmayan değer 422 döner.
+- API her zaman metin kodu kullanır; sayısal değer yalnızca BLE'de ve profil eşiği PUT'unda (`activity_id`, 16.1) geçer. Listede olmayan kod 422 döner.
+- `general` yalnızca düşme eşiği kodudur (`/me/fall-thresholds/general`, `activity_id: 255`); ölçüm ve olaylarda kullanılmaz.
+- **`safe_fall_test` cihaz verisinden asla türetilmez.** Bu kodla gönderilen olay test sayılır (`is_test = true`) ve takipçilere bildirim gitmez. Yalnızca kullanıcı uygulamada test modunu elle seçtiğinde olay `activity_code` alanında kullanılır.
 
 ### 2.4. Ayar protokolü ↔ eşik API alanları
 
-Telefon, cihaza yazacağı ayarı `GET /me/device-config/:activity_code` (6.5) ile alır ve komutları sırayla yazar:
+Telefon cihaza yazacağı paketi `GET /profiles/{profile_id}/device-config` (16.2) ile alır ve `ble_commands` dizisini sırayla ayar karakteristiğine yazar:
 
 ```text
-BEGIN
-ACT,<0-8>
+BEGIN,<config_version>
 HR,<hr_critical_low_bpm>,<hr_warning_low_bpm>,<hr_warning_high_bpm>,<hr_critical_high_bpm>
 O2,<spo2_critical_low_percent>,<spo2_warning_low_percent>
 GS,<gsr_warning_delta_pct>,<gsr_high_delta_pct>
-F1,<freefall_threshold_mps2>,<impact_threshold_mps2>
-F2,<still_std_threshold_mps2>,<still_duration_ms>
+F1,<act>,<freefall_threshold_mps2>,<impact_threshold_mps2>       × 7 (act = 0,1,2,3,4,5,255)
+F2,<act>,<still_std_threshold_mps2>,<still_duration_ms>          × 7
 COMMIT
 ```
 
-- Altı satırın hepsi gönderilmeden `COMMIT` yapılırsa cihaz `CFG_ERR,MISSING` döner.
-- Aralık dışı değerlerde cihaz `CFG_ERR,RANGE` döner ve eski ayarı korur. Backend aynı aralıkları uygular (bölüm 6).
-- Cihaz `CFG_OK` döndükten sonra telefon `config_version`'ı uygulanmış kabul eder ve heartbeat ile bildirir (3.4).
-- `GCAL` komutu GSR baz seviyesini yeniden ölçtürür (30 sn). Bu sürede `gsr_baseline_valid = false` olur.
+- Paket 19 komuttur. Her komut ayrı yazılabilir ya da tek yazımda `\n` veya `;` ile ayrılabilir (komut başına en fazla 71 karakter).
+- `BEGIN` sürümsüz gönderilirse cihaz `CFG_ERR,NO_VERSION` döner. Cihaz `CFG_READY,<sürüm>` ile hazır olduğunu, `CFG_OK,<sürüm>` ile uyguladığını bildirir.
+- 17 satırın (HR, O2, GS, 7 × F1, 7 × F2) hepsi gelmeden `COMMIT` yapılırsa `CFG_ERR,MISSING`; aralık dışı değerde `CFG_ERR,RANGE` döner ve cihaz eski ayarı korur. Bilinmeyen yuva `CFG_ERR,ACTIVITY`, bilinmeyen komut `CFG_ERR,COMMAND` döner. Backend aynı aralıkları uygular (6.2, 6.4).
+- `CFG_READY`, `CFG_OK` ve `CFG_ERR` telefon tarafından 16.3'e bildirilir. `CFG_OK` sonrası ölçümlerde `config_version` bu sürümle gönderilir.
+- İsteğe bağlı `SB,<ms>` (SOS düğmesinde "İYİYİM" için basılı tutma süresi, 2000–15000) backend paketinde yoktur; gönderilmezse cihaz mevcut değeri korur.
+- Diğer komutlar: `GCAL` GSR baz seviyesini yeniden ölçtürür (30 sn, bu sürede `gsrDelta = -1`); `STATUS` ayarı seri porta yazar; `DEBUG,1`/`DEBUG,0` `D,…` tanı paketlerini açar/kapatır; `QCLEAR` yalnızca testte kullanılır.
 
-### 2.5. SOS
+### 2.5. Olay paketleri (`E`) ve onay (`ACK`)
 
-Bileklikteki SOS düğmesine basılınca veri karakteristiğinden düz metin `SOS` gelir. Telefon bunu `event_type = manual_sos` olarak hemen gönderir (7.1).
+Cihaz olayları kalıcı bir kuyrukta (en fazla 12) tutar ve telefon `ACK,<id>` gönderene kadar 3 saniyede bir yeniden gönderir. SOS önceliklidir.
 
-> **Güvenlik notu (firmware işi):** Ayar karakteristiği şu an BLE eşleşmesi/şifreleme olmadan yazılabiliyor. Menzildeki başka bir cihaz eşikleri değiştirebilir. Firmware'de BLE bonding (Just Works yerine passkey) etkinleştirilmelidir.
+```text
+E,SOS,<id>,<çalışma_ms>,<gecikmeli>,<act>
+E,FALL,<id>,<çalışma_ms>,<gecikmeli>,<act>
+E,OK,<id>,<çalışma_ms>,<gecikmeli>,<act>,<ref_id>
+```
+
+| Alan | Anlamı |
+|---|---|
+| `id` | Cihazın olay numarası (kalıcı sayaç, yeniden başlatmada sıfırlanmaz) |
+| `çalışma_ms` | Olayın cihaz açılışından itibaren milisaniye cinsinden zamanı |
+| `gecikmeli` | `1`: olay bağlantı yokken veya önceki açılışta oluştu |
+| `act` | Olay anındaki aktivite (2.3) |
+| `ref_id` | `OK` için kapatılan olayın `id`'si |
+
+| Paket | Telefonun yapacağı |
+|---|---|
+| `E,SOS` | `POST /me/devices/{device_id}/events` ile `event_type: "manual_sos"` (7.1) |
+| `E,FALL` | Aynı uç ile `event_type: "fall"` (7.1) |
+| `E,OK` | "İYİYİM": SOS düğmesine basılı tutularak açık olay kapatıldı. `ref_id`'ye karşılık gelen olay `pending` ise `PUT /me/events/{id}` `{"action":"cancel"}`, `escalated` ise `{"action":"resolve"}` (7.4). SOS her zaman `escalated` olduğundan `resolve` gerekir |
+
+- **`event_key`:** Telefon her cihaz olay `id`'si için bir UUID üretir ve `id → UUID` eşlemesini kalıcı saklar. Aynı `id` yeniden geldiğinde aynı UUID gönderilir; sunucu tekrarı ikinci olay olarak kaydetmez. Cihaz `id`'si doğrudan anahtar yapılmaz: cihaz belleği silinirse numaralar baştan başlar.
+- **`ACK,<id>`:** Olay telefonda kalıcı kuyruğa yazılınca gönderilir. Sunucuya ulaşmayı beklemek gerekmez, ama kayıt yapılmadan ACK gönderilmez; aksi hâlde olay kaybolur.
+- **`detected_at`:** `gecikmeli = 0` ise paketin alındığı an. `gecikmeli = 1` ise bağlantı başındaki `BOOT,<sebep>,<çalışma_sn>` paketiyle aynı açılıştaki gerçek zaman hesaplanabilir. Önceki açılıştan kalan olayın gerçek zamanı bilinmez; alındığı an gönderilir. Telefon düşme ve SOS olayları, daha yeni ölçümler işlenmiş olsa da reddedilmez (7.1).
+- `act = 255` ise `activity_code: null` gönderilir.
+
+> **Güvenlik notu:** Eşleşme Just Works'tür (PIN yok). Bluetooth açıkken ve kayıtlı telefon yokken menzildeki ilk telefon eşleşebilir. Kayıtlı telefon varsa yabancı eşleşmeler reddedilir.
 
 ---
 
@@ -324,7 +355,9 @@ Request:
 
 `device_code` bilekliği tekil olarak tanımlayan koddur (1–64 karakter, sistemde benzersiz).
 
-> **Açık konu (firmware):** Tüm bileklikler şu an aynı BLE adıyla (`GuardianBand`) yayın yapıyor. Telefonun gördüğü BLE kimliği Android'de MAC adresi, iOS'ta ise telefona özel bir UUID'dir. Bu yüzden ikisi de güvenilir bir `device_code` değildir. Firmware, ESP32 eFuse MAC'inden türetilen bir kimliği yayın adına (`GuardianBand-24A160B3C4D5`) veya okunabilir bir karakteristiğe eklemelidir. Telefon `device_code`'u buradan alır.
+**Android'de `device_code` kuralı (v1.16):** Tüm bileklikler aynı adla (`GuardianBand`) yayın yapar. Firmware v4 BLE gizliliğini (rastgele adres) açmadığından ESP32 sabit bir BLE adresiyle görünür ve Android bu adresi gerçek değeriyle verir (`ScanResult.device.address`). `device_code` = `GB-` + adres, iki nokta üst üste olmadan ve büyük harfle: `24:A1:60:B3:C4:D7` → `GB-24A160B3C4D7`.
+
+> **Sınırlar:** iOS bu adresi vermez (telefona özel UUID gösterir). Firmware ileride BLE gizliliği açarsa adres değişir. Firmware'e kimlik eklenecekse yayın adına aynı değer yazılmalıdır: `esp_read_mac(..., ESP_MAC_BT)` ile **BT MAC'i** (eFuse taban MAC'i değil), böylece mevcut kayıtlar eşleşmeye devam eder.
 
 Response – HTTP 201:
 
@@ -456,7 +489,7 @@ Request:
 }
 ```
 
-Tüm alanlar opsiyoneldir. Gönderilmeyen alan değişmez. Mevcut firmware pil ölçmediği için `battery_level` `null` gönderilir (0–100 tamsayı veya null). `applied_config_version`: 1–4294967295 tamsayı veya null (eski istemci alanı; CFG_OK yerine geçmez); `active_activity_code`: 2.3 tablosu veya null.
+Tüm alanlar opsiyoneldir. Gönderilmeyen alan değişmez. Mevcut firmware pil ölçmediği için `battery_level` `null` gönderilir (0–100 tamsayı veya null). `applied_config_version`: 1–4294967295 tamsayı veya null (eski istemci alanı; CFG_OK yerine geçmez); `active_activity_code`: cihazın son algıladığı aktivite (2.3 tablosu; `act = 255` ise null).
 
 Response:
 
@@ -490,7 +523,7 @@ Response:
 }
 ```
 
-`config_up_to_date` yalnızca mevcut profil, cihaz, açık atama, ayar sürümü ve aktiviteyle eşleşen kayıtlı **CFG_OK** varsa `true` olur. Heartbeat ile onay oluşturulmaz; `applied_config_version` gönderimi yalnızca tür/aralık açısından doğrulanır ve onaylı sürümü değiştirmez. Onaydan sonra `active_activity_code` farklı veya `null` bildirilirse eski onay silinir; eski aktiviteye dönmek başarıyı diriltmez. Yeniden CFG_READY → CFG_OK gerekir. Profilsiz cihazda bu alan daima `false` olur.
+`config_up_to_date` yalnızca mevcut profil, cihaz, açık atama ve ayar sürümüyle eşleşen kayıtlı **CFG_OK** varsa `true` olur. Heartbeat ile onay oluşturulmaz; `applied_config_version` gönderimi yalnızca tür/aralık açısından doğrulanır ve onaylı sürümü değiştirmez. v1.16: Firmware v4 tüm aktivite yuvalarını tek pakette aldığından onay aktiviteye bağlı değildir; `active_activity_code` değişmesi onayı silmez. Profilsiz cihazda bu alan daima `false` olur.
 
 v1.13: Heartbeat korunur. Her çağrı `last_status_at` alanını (telefonun son bildirimi) tazeler ve yanıtta `connection` nesnesi döner. BLE bağlantı/kesinti olaylarını bildirmek için 3.14'teki `POST /me/devices/:deviceId/status` kullanılır. Bu uç heartbeat alanlarını da kabul eder, yani yeni istemci yalnızca onu çağırabilir.
 
@@ -1079,6 +1112,8 @@ Bu bölüm hukuki görüş değildir; canlıya çıkmadan önce bir hukuk danı�
 
 Telefon BLE paketlerini biriktirip gönderebilir. Bir istekte en az 1, en fazla 60 ölçüm gönderilir. Bağlantı yoksa telefon paketleri tamponlar ve bağlantı gelince sırayla gönderir.
 
+> **v1.16:** Bu uç eski firmware'in `level` alanlı paketine göre korunur; `severity_level` burada zorunludur. Firmware v4 (`M` paketi, `level` yok) için 4.4'teki `POST /measurements/batch` kullanılır. Olay değerlendirmesi (7.2) iki uçta aynıdır.
+
 Request:
 
 ```json
@@ -1326,7 +1361,8 @@ Request:
       "spo2": 98,
       "gsr_change": 12,
       "fall_candidate": 0,
-      "level": 1
+      "activity_code": "slow_walk",
+      "config_version": 4
     },
     {
       "sample_id": "unique-id-002",
@@ -1335,7 +1371,8 @@ Request:
       "spo2": null,
       "gsr_change": null,
       "fall_candidate": 0,
-      "level": 0
+      "activity_code": null,
+      "config_version": 4
     }
   ]
 }
@@ -1357,9 +1394,9 @@ Request:
 | `heart_rate` | number \| null | Evet | `heart_rate_bpm` (30–250) + `heart_rate_valid` (`null` ise `false`, `-1` kabul edilmez) |
 | `spo2` | number \| null | Evet | `spo2_percent` (0–100) + `spo2_valid` (`null` ise `false`, `-1` kabul edilmez) |
 | `gsr_change` | number \| null | Evet | `gsr_change_pct` (0–999) + `gsr_baseline_valid` (`null` ise `false`, `-1` kabul edilmez) |
-| `fall_candidate` | `0` \| `1` \| boolean | Evet | `fall_candidate` (`1` / `true` → `true`, `0` / `false` → `false`) |
-| `level` | integer | Evet | `severity_level` (`0`, `1` veya `2`) |
-| `activity_code` | string \| null | Hayır | Gönderilirse 2.3 tablosundaki kodlardan biri; gönderilmezse `null` |
+| `fall_candidate` | `0` \| `1` \| boolean | Evet | `fall_candidate` (`1` / `true` → `true`, `0` / `false` → `false`). Yalnızca saklanır; olay açmaz (7.2) |
+| `level` | integer \| null | Hayır | `severity_level` (`0`, `1` veya `2`). Firmware v4 göndermez: gönderilmez veya `null` ise `null` kaydedilir ve önemi sunucu hesaplar (7.2). Gönderilirse kritik kararı için o kullanılır |
+| `activity_code` | string \| null | Hayır | Gönderilirse 2.3 tablosundaki kodlardan biri (`general` hariç); gönderilmezse veya cihaz `act = 255` bildirdiyse `null` |
 | `config_version` | integer \| null | Hayır | Gönderilirse 1–4294967295 tamsayı; gönderilmezse `null` |
 | `fall_detected` | `0` \| `1` \| boolean \| null | Hayır | Kesinleşmiş düşme tespiti (`fall_detected`); gönderilmezse `null` |
 | `impact_g` | number \| null | Hayır | Darbe büyüklüğü (`impact_g`, 0–1000 g); gönderilmezse `null` (`-1` kabul edilmez) |
@@ -1418,7 +1455,7 @@ Response – HTTP 200:
 | `failed` | Alan doğrulama hatası (`measurement_id: null`) veya aynı `sample_id` farklı içerik/farklı profil altında kayıtlı (`measurement_id` dolu); `error` dizisi nedenleri listeler | Tampondan sil, hata günlüğüne yaz |
 
 - Cihazın `last_seen_at` alanı yalnızca en az bir öğe `saved` olduğunda güncellenir.
-- 10 dakikadan yeni ve `level = 2` olan geçerli ölçümler, 4.1 ile aynı şekilde sunucu yaşamsal değer olaylarını üretir (7.2).
+- 10 dakikadan yeni geçerli ölçümler, 4.1 ile aynı çekirdekle sunucu yaşamsal değer olaylarını üretir (7.2). `level` gönderilmeyen ölçümde kritik kalıcılığını sunucu hesaplar.
 
 ---
 
@@ -1575,7 +1612,7 @@ Request:
 
 Response: 6.1 ile aynı yapı, `config_version` bir artmış olarak döner.
 
-`is_enabled = false` iken sunucu yaşamsal değer olayı üretmez (7.2). Cihaz kendi `severity_level` hesabını yine yapar.
+`is_enabled = false` iken sunucu yaşamsal değer olayı üretmez (7.2). Firmware v4 fizyolojik eşikleri yalnızca saklar; değerlendirmeyi sunucu yapar.
 
 ### 6.3. Düşme eşiklerini listeleme
 
@@ -1592,10 +1629,10 @@ Response:
     "fall_thresholds": [
       {
         "activity_code": "rest",
-        "freefall_threshold_mps2": 3.0,
+        "freefall_threshold_mps2": 5.5,
         "impact_threshold_mps2": 18.0,
         "still_std_threshold_mps2": 1.4,
-        "still_duration_ms": 1000,
+        "still_duration_ms": 5000,
         "created_at": "2026-12-02T12:00:00.000Z",
         "updated_at": "2026-12-02T12:00:00.000Z"
       }
@@ -1604,39 +1641,41 @@ Response:
 }
 ```
 
-Liste her zaman 2.3'teki 9 aktivitenin hepsini içerir. Hepsi kayıtta firmware varsayılanlarıyla (3.0 / 18.0 / 1.4 / 1000) oluşturulur.
+Liste her zaman 10 satır içerir: 2.3'teki 9 aktivite ve cihazın 255 yuvası için `general`. Yeni hesap ve profillerde satırlar firmware v4 varsayılanlarıyla oluşturulur: serbest düşüş 5.5, hareketsizlik 1.4 / 5000 ms; darbe `rest` 18, `slow_walk` 20, `fast_walk` 24, `sit_stand` 20, `carry_swing` 20, `stairs` 24, diğerleri ve `general` 20. v1.16 öncesinde oluşturulmuş satırlar (3.0 / 18.0 / 1.4 / 1000) değiştirilmez. Cihaza yalnızca 7 yuva yazılır (2.4); `soft_surface_drop`, `sudden_direction_change` ve `safe_fall_test` satırları cihaza gönderilmez.
 
 | Alan | Birim | Anlamı (firmware düşme durum makinesi) |
 |---|---|---|
 | `freefall_threshold_mps2` | m/s² | İvme büyüklüğü bunun altına inerse serbest düşüş adayı |
 | `impact_threshold_mps2` | m/s² | Serbest düşüşten sonra 1,5 sn içinde bunun üstüne çıkarsa darbe |
-| `still_std_threshold_mps2` | m/s² | Darbeden sonra ivme standart sapması bunun altındaysa hareketsiz |
-| `still_duration_ms` | ms | Hareketsizliğin düşme adayı sayılması için gereken süre |
+| `still_std_threshold_mps2` | m/s² | Darbeden sonra 0,4 sn'lik ivme standart sapması bunun altındaysa hareketsiz |
+| `still_duration_ms` | ms | Darbeden sonra kesintisiz hareketsizlik bu süreye ulaşınca düşme doğrulanır (`E,FALL`) |
 
 ### 6.4. Tek aktivitenin düşme eşiğini getirme / güncelleme
 
 **GET** `/me/fall-thresholds/:activity_code`
 **PUT** `/me/fall-thresholds/:activity_code`
 
+`activity_code`: 2.3'teki 9 kod veya `general` (cihazın 255 yuvası).
+
 PUT request (tam değiştirme, tüm alanlar zorunlu):
 
 ```json
 {
-  "freefall_threshold_mps2": 3.0,
-  "impact_threshold_mps2": 18.0,
+  "freefall_threshold_mps2": 5.5,
+  "impact_threshold_mps2": 20.0,
   "still_std_threshold_mps2": 1.4,
-  "still_duration_ms": 1000
+  "still_duration_ms": 5000
 }
 ```
 
-**Geçerlilik aralıkları** (firmware ile aynı):
+**Geçerlilik aralıkları** (firmware v4 `validFall()` ile aynı; aksi hâlde cihaz `CFG_ERR,RANGE` döner):
 
 | Kural |
 |---|
-| `0.5 <= freefall_threshold_mps2 <= 5.0` |
-| `5.0 <= impact_threshold_mps2 <= 60.0` ve `impact_threshold_mps2 > freefall_threshold_mps2` |
+| `0.5 <= freefall_threshold_mps2 <= 8.0` |
+| `10.0 <= impact_threshold_mps2 <= 60.0` ve `impact_threshold_mps2 > freefall_threshold_mps2 + 5` |
 | `0.1 <= still_std_threshold_mps2 <= 5.0` |
-| `300 <= still_duration_ms <= 5000` (tamsayı) |
+| `300 <= still_duration_ms <= 10000` (tamsayı) |
 
 Response:
 
@@ -1646,10 +1685,10 @@ Response:
   "message": "Düşme eşiği güncellendi.",
   "data": {
     "activity_code": "slow_walk",
-    "freefall_threshold_mps2": 3.0,
+    "freefall_threshold_mps2": 5.5,
     "impact_threshold_mps2": 20.0,
     "still_std_threshold_mps2": 1.4,
-    "still_duration_ms": 1000,
+    "still_duration_ms": 5000,
     "config_version": 4,
     "created_at": "2026-12-02T12:00:00.000Z",
     "updated_at": "2026-12-02T12:45:00.000Z"
@@ -1665,7 +1704,7 @@ Geçersiz `activity_code` 404 döner.
 
 **GET** `/me/device-config/:activity_code`
 
-Fizyolojik eşikleri ve seçilen aktivitenin düşme eşiğini tek ayar seti olarak, BLE komutlarıyla birlikte döndürür.
+Fizyolojik eşikleri ve cihazın 7 düşme yuvasının eşiklerini firmware v4 ayar paketi olarak (2.4) döndürür. v1.16: Paket aktiviteden bağımsızdır; yol parametresi eski istemciler için yalnızca doğrulanır (geçersiz kod 404). Yanıttan `activity_code` ve `activity_id` kaldırıldı. Yeni istemciler 16.2'yi kullanır.
 
 Response:
 
@@ -1674,22 +1713,33 @@ Response:
   "success": true,
   "message": "Cihaz ayarı hazırlandı.",
   "data": {
-    "activity_code": "slow_walk",
-    "activity_id": 1,
     "config_version": 4,
     "ble_commands": [
-      "BEGIN",
-      "ACT,1",
+      "BEGIN,4",
       "HR,50,60,100,120",
       "O2,91,95",
       "GS,10,20",
-      "F1,3.0,20.0",
-      "F2,1.4,1000",
+      "F1,0,5.5,18.0",
+      "F1,1,5.5,20.0",
+      "F1,2,5.5,24.0",
+      "F1,3,5.5,20.0",
+      "F1,4,5.5,20.0",
+      "F1,5,5.5,24.0",
+      "F1,255,5.5,20.0",
+      "F2,0,1.4,5000",
+      "F2,1,1.4,5000",
+      "F2,2,1.4,5000",
+      "F2,3,1.4,5000",
+      "F2,4,1.4,5000",
+      "F2,5,1.4,5000",
+      "F2,255,1.4,5000",
       "COMMIT"
     ]
   }
 }
 ```
+
+Fizyolojik eşiklerden biri tanımsızsa veya cihaza yazılacak 7 yuvadan biri firmware aralığı dışındaysa 409 döner; `error.details` alanı gösterir (ör. `fall_thresholds.stairs.impact_threshold_mps2`). v1.16 öncesi kayıtlarda darbe eşiği 10'un altında olabilir; önce 6.4 ile güncellenmelidir.
 
 **`config_version` kuralı:** Profil başına tek sayaçtır. Fizyolojik eşik, aktivite veya düşme eşiği güncelleyen her başarılı PUT sayacı bir artırır; eşzamanlı güncellemeler sıraya alınır. Üst sınır 4294967295'tir; aşılması 409 döner ve değişiklik yapılmaz. Telefon ayarı BLE ile uygulayıp CFG_OK alınca §16.3 uçuna bildirir. Ölçümlerde kullanılan `config_version` gönderilir; heartbeat sürüm bildirimi onay sayılmaz. Henüz profili olmayan eski istemcilerde hesap başlangıç ayarı sayacı korunur.
 
@@ -1701,8 +1751,8 @@ Response:
 
 | `event_type` | Kaynak | Önem/geri sayım |
 |---|---|---|
-| `fall` | Ölçüm: `fall_candidate` veya `fall_detected`; telefon: tamamlanmış düşme bildirimi | Aday warning; kesinleşen/telefon critical ve geri sayım |
-| `manual_sos` | Telefon, BLE SOS | Daima critical; doğrudan escalated, geri sayım yok |
+| `fall` | Telefon: firmware `E,FALL` (2.5); ölçüm: yalnızca `fall_detected = true` (eski istemci alanı) | Critical ve geri sayım. v1.16: `fall_candidate` olay açmaz |
+| `manual_sos` | Telefon: firmware `E,SOS` (2.5) | Daima critical; doğrudan escalated, geri sayım yok |
 | `high_heart_rate` | Sunucu, geçerli nabız ve profil eşikleri | warning/critical |
 | `low_heart_rate` | Sunucu, geçerli nabız ve profil eşikleri | warning/critical |
 | `low_spo2` | Sunucu, geçerli SpO₂ ve profil eşikleri | warning/critical |
@@ -1716,7 +1766,8 @@ Response:
 - Warning → critical aynı olay kimliğinde gerçekleşir. Geri sayım kritikleşme anında sunucu saatinden başlar. Yeniden gelen paketler deadline'ı uzatmaz, önem devam eden dönem içinde düşürülmez.
 - Kullanıcının iptal/çözme işlemi fiziksel koşulun normale döndüğünün kanıtı değildir. Kapalı kritik olay aynı koşul sürerken yeniden açılmaz. Kapatılmış bir warning gerçekten kritikleşirse aynı ID kritik olarak yeniden pending/escalated yapılır; kritik uyarı bastırılmaz.
 - Koşulun normalleşmesi `condition_cleared_at` ile ayrı tutulur. Kritik alarm sensörün tek normal paketiyle iptal edilmez; mevcut alarm kullanıcı/worker akışını korur. Koşul daha sonra tekrar başlarsa yeni ID açılır; önceki alarmın kullanıcı durumu ayrıca saklanır.
-- Dönem kapsamı profil + tür + test modudur. Profilsiz legacy cihazlarda cihaz + tür + test modu kullanılır. Kullanıcı kapatması dışında manuel SOS yeni düğme çağrısı olarak yeni anahtarla tekrar açılabilir.
+- Dönem kapsamı profil + tür + test modudur. Profilsiz legacy cihazlarda cihaz + tür + test modu kullanılır.
+- **Ayrık cihaz olayları (v1.16):** Telefonun gönderdiği `manual_sos` ve `fall` sürekli bir koşul değil, cihazın doğruladığı tekil olaylardır. Açık bir olay varken gelen yeni anahtar o olayla birleşir. Kullanıcı olayı kapattıktan sonra (iptal/çözme; firmware'de "İYİYİM" `E,OK`) yeni anahtar **yeni alarm** açar.
 
 **Kalıcı tekrar önleme:** Cihaz + olay anahtarı her zaman ilk bağlandığı olaya gider; açık bir olayla birleştirilen farklı telefon anahtarları da kaydedilir. Normalleşme/kapatma sonrası bu eski anahtarlar yeni alarm üretmez. `event_key` iki tabloda aynı binary, büyük/küçük harfe duyarlı karşılaştırmayı kullanır. Telefon aynı yeniden gönderimde anahtarı birebir korumalıdır. `srv-` öneki (ASCII, büyük/küçük harf fark etmeksizin) yeni telefon anahtarlarında ayrılmıştır. Önceki sürümden kalan tam sunucu anahtarı çakışmasında sunucu farklı, rastgele anahtar kullanır; eski telefon kaydı yeni sunucu olayını bastıramaz.
 
@@ -1742,8 +1793,8 @@ Request:
 |---|---|---|
 | `event_key` | Evet | Telefonun ürettiği UUID, 1–64 Unicode kod noktası. Cihaz başına benzersiz ve binary karşılaştırılır; `srv-` öneki ayrılmıştır; yeniden gönderimde birebir aynı kalır. Baş veya sonda boşluk varsa kırpılmaz, 422 döner |
 | `event_type` | Evet | `fall` veya `manual_sos` |
-| `detected_at` | Evet | Telefonun BLE olayını aldığı an; bölüm 13'teki zaman kuralları geçerli |
-| `activity_code` | Evet | 2.3 tablosu |
+| `detected_at` | Evet | Telefonun BLE olayını aldığı an (gecikmeli olay için 2.5); bölüm 13'teki zaman kuralları geçerli |
+| `activity_code` | Hayır | 2.3 tablosu (`general` hariç). v1.16: cihaz `act = 255` bildirdiyse `null` veya gönderilmez. `safe_fall_test` olayı test yapar |
 | `measurement_sample_id` | Hayır | Gönderilmez/null ise bağ yok. Gönderilirse cihazın mevcut profiline ait ölçüm bulunmalıdır; bulunmazsa 422, başka profil geçmişindeyse 409. İlk tetikleyen ölçüm bağı korunur |
 | `description` | Hayır | null veya 1–500 Unicode kod noktası. Gönderilmezse olay türünden açıklama üretilir; eski bilinmeyen kayıtlar null kalır |
 
@@ -1792,18 +1843,22 @@ Profil bağlı ölçüm kendi profil eşiklerini kullanır; profilesiz legacy ö
 
 | Tür | Warning eşiği | Critical eşiği |
 |---|---|---|
-| `high_heart_rate` | Geçerli nabız ≥ `hr_warning_high_bpm` | Geçerli nabız ≥ `hr_critical_high_bpm` ve `severity_level = 2` |
-| `low_heart_rate` | Geçerli nabız < `hr_warning_low_bpm` | Geçerli nabız < `hr_critical_low_bpm` ve `severity_level = 2` |
-| `low_spo2` | Geçerli SpO₂ ≤ `spo2_warning_low_percent` | Geçerli SpO₂ ≤ `spo2_critical_low_percent` ve `severity_level = 2` |
-| `fall` | `fall_candidate = true` | `fall_detected = true` veya telefonun fall bildirimi |
+| `high_heart_rate` | Geçerli nabız ≥ `hr_warning_high_bpm` | Geçerli nabız ≥ `hr_critical_high_bpm` ve **kalıcılık** |
+| `low_heart_rate` | Geçerli nabız < `hr_warning_low_bpm` | Geçerli nabız < `hr_critical_low_bpm` ve **kalıcılık** |
+| `low_spo2` | Geçerli SpO₂ ≤ `spo2_warning_low_percent` | Geçerli SpO₂ ≤ `spo2_critical_low_percent` ve **kalıcılık** |
+| `fall` | — (v1.16: `fall_candidate` olay açmaz) | `fall_detected = true` veya telefonun fall bildirimi (7.1) |
 
-- Fizyolojik kritikler için önceki firmware 5 saniyelik kalıcılık sözleşmesi (`level = 2`) korunur. Değer kritik eşiği aşsa da level 2 değilse warning olarak tutulur. Level 2 ama normal sensör değeri olay açmaz. Düşme bayrakları fizyolojik `is_enabled` ayarından bağımsızdır.
+**Kalıcılık:** Kritik değer tek pakette kritik olay açmaz; en az 5 sn sürmelidir.
+- **`level` gönderilmediyse veya `null` ise (firmware v4):** Sunucu, aynı bileklik ve profilde bu ölçümle biten kesintisiz kritik gözlem dizisinin en az 5 sn sürdüğünü denetler. Dizideki ardışık ölçümler arasında en fazla 2,5 sn boşluk olabilir. Geçersiz (`null`) değer veya kritik olmayan geçerli değer diziyi böler. Önceki ölçümler o anki profil eşikleriyle değerlendirilir; dizi aynı istekteki önceki öğeleri de kapsar.
+- **`level` gönderildiyse (eski firmware):** Kritik için `level = 2` gerekir. Değer kritik eşiği aşsa da level 2 değilse warning olarak tutulur.
+- Level 2 ama normal sensör değeri olay açmaz. Düşme fizyolojik `is_enabled` ayarından bağımsızdır.
+- **`fall_candidate`** ölçümde yalnızca saklanır. Bu bayrağın 1 olduğu ölçüm düşme koşuluna dokunmaz: olay açmaz, açık olayı veya koşulu temizlemez, zaman imlecini ilerletmez. Bayrak 0 olan sonraki ölçüm düşme koşulunu normal sayar.
 - Her türün geçerli normal değeri koşulu temizler; null/geçersiz sensör normal sayılmaz. Eksik eşik veya kapalı fizyolojik değerlendirme iyileşme olarak yorumlanmaz.
 - Her dönem için zaman imleci tutulur. Daha eski ölçüm geçmişe kaydedilir fakat koşulu/alarmları değiştirmez. Eşit zamanda mevcut anormal gözlem normalle ezilmez; önem yükseltilebilir. Daha önce aynı zamanda normal gözlem işlenmişse ikinci çelişkili gözlem yeni alarm açmaz.
 - Sıralama özgün gözlem zamanıyla yapılır; gelecekteki iki farklı örnek aynı sunucu zamanına kırpılıp eşitlenmez. Bölüm 13'teki en fazla 5 dakikalık ileri saat toleransı korunur; geri sayım yine sunucu kabul/kritikleşme anından başlar.
 - `measured_at` 10 dakikadan eskiyse ölçüm sadece saklanır; yeni olay açmaz, mevcut koşulu da temizlemez.
 - Sunucu anahtarı normalde `srv-<sample_id>-<event_type>` (uzunsa hash) biçimindedir. İlk kaynak ölçüm bağlanır; uyarıdan kritiğe geçişte bu bağ değiştirilmez, son gözlem `last_detected_at` ile belirtilir.
-- Telefon olayı için, daha yeni bir gözlem işlenmişse eski yeni-anahtarlı bildirim 409 alır. Önceden kaydedilmiş anahtarın idempotent tekrarı bu kontrolden önce eski olayı döndürür.
+- Ayrık telefon olayları (`manual_sos`, `fall`) bu zaman imleci kuralına takılmaz: daha yeni bir ölçüm işlenmiş olsa da kabul edilir (bağlantı kopukken cihaz kuyruğunda bekleyen `E,FALL`). İmleç geri gitmez. Önceden kaydedilmiş anahtarın idempotent tekrarı eski olayı döndürür.
 
 ### 7.3. Olayları listeleme
 
@@ -1894,6 +1949,12 @@ Response:
 ```
 
 Geri sayım backend tarafından yönetilir. Mobil uygulama kapalı olsa bile sunucu `deadline_at` geçen `pending` olayları `escalated` yapar ve bildirimleri gönderir (bölüm 11).
+
+**Bileklikten "İYİYİM" (`E,OK`, 2.5):** Telefon `ref_id`'nin karşılığı olan olayın güncel durumuna bakar.
+- `pending` ve geri sayım sürüyorsa `cancel` gönderir.
+- `escalated` ise (SOS daima böyledir) `resolve` gönderir.
+- 409 alırsa olayı yeniden okuyup duruma göre tekrar dener. Deadline geçmiş ama worker henüz `escalated` yapmamışsa ikisi de 409 döner; birkaç saniye sonra `resolve` geçerli olur.
+- `ACK` yalnızca işlem telefonda kalıcı kuyruğa yazıldıktan sonra gönderilir.
 
 ---
 
@@ -3120,10 +3181,10 @@ Profil sahibi veya kabul edilmiş profil izni olan kullanıcı okuyabilir. Yetki
     "activity_code": "rest",
     "fall_thresholds": {
       "activity_code": "rest",
-      "freefall_threshold_mps2": 3,
+      "freefall_threshold_mps2": 5.5,
       "impact_threshold_mps2": 18,
       "still_std_threshold_mps2": 1.4,
-      "still_duration_ms": 1000,
+      "still_duration_ms": 5000,
       "created_at": "2026-12-03T12:00:00.000Z",
       "updated_at": "2026-12-03T12:00:00.000Z"
     },
@@ -3135,7 +3196,7 @@ Profil sahibi veya kabul edilmiş profil izni olan kullanıcı okuyabilir. Yetki
 
 **PUT** `/profiles/{profile_id}/thresholds`
 
-Yalnızca profil sahibi (`monitored`) yazabilir. Tam değiştirme: aşağıdaki alanların tamamı zorunludur. `activity_id` 0–8 tamsayıdır (§2.3), yalnız seçilen aktivitenin düşme satırı güncellenir; diğer sekiz satır korunur. `is_enabled` JSON boolean olmalıdır. Birimler ve sayısal aralıklar §6.2/§6.4 ile aynıdır. Fizyolojik değerler 2, ivme eşikleri 4 ondalığa yuvarlandıktan sonra sıralama kuralları tekrar denetlenir; eşitlenen alt/üst sınırlar 422 döner.
+Yalnızca profil sahibi (`monitored`) yazabilir. Tam değiştirme: aşağıdaki alanların tamamı zorunludur. `activity_id` 0–8 veya 255 tamsayıdır (§2.3; 255 = `general` yuvası). Yalnız bu aktivitenin düşme satırı güncellenir, diğer dokuz satır korunur. Seçilen aktivite GET yanıtında `activity_id`/`activity_code`/`fall_thresholds` olarak döner; yalnızca hangi satırın gösterildiğini belirler, cihazın kullandığı aktiviteyi seçmez (firmware v4 aktiviteyi kendisi algılar). Tüm satırlar için `GET /me/fall-thresholds?profile_id=…` (6.3). `is_enabled` JSON boolean olmalıdır. Birimler ve sayısal aralıklar §6.2/§6.4 ile aynıdır. Fizyolojik değerler 2, ivme eşikleri 4 ondalığa yuvarlandıktan sonra sıralama kuralları tekrar denetlenir; eşitlenen alt/üst sınırlar 422 döner.
 
 ```json
 {
@@ -3150,10 +3211,10 @@ Yalnızca profil sahibi (`monitored`) yazabilir. Tam değiştirme: aşağıdaki 
   "is_enabled": true,
   "activity_id": 0,
   "fall_thresholds": {
-    "freefall_threshold_mps2": 3,
+    "freefall_threshold_mps2": 5.5,
     "impact_threshold_mps2": 18,
     "still_std_threshold_mps2": 1.4,
-    "still_duration_ms": 1000
+    "still_duration_ms": 5000
   }
 }
 ```
@@ -3164,7 +3225,7 @@ Yanıt GET ile aynı yapıdır; `config_version` bir artar, eski senkronizasyon 
 
 **GET** `/profiles/{profile_id}/device-config`
 
-Yalnızca sahibi alabilir; takipçi için 403. Profilin seçili aktivitesini ve aynı sürümdeki eşiklerini döndürür. Eski NULL/aralık dışı eşik varsa 409; önce profil PUT ile tamamlanmalıdır. Salt GET herhangi bir onay oluşturmaz. BLE akışı §2.4 ile aynıdır.
+Yalnızca sahibi alabilir; takipçi için 403. Profilin güncel sürümündeki fizyolojik eşikleri ve cihazın 7 düşme yuvasını firmware v4 ayar paketi olarak döndürür (§2.4). Eski NULL veya firmware aralığı dışındaki eşik varsa 409 döner, `error.details` alanı gösterir (ör. `fall_thresholds.stairs.impact_threshold_mps2`); önce profil PUT veya 6.4 ile düzeltilmelidir. Cihazda yuvası olmayan 3 aktivite (`soft_surface_drop`, `sudden_direction_change`, `safe_fall_test`) denetlenmez. Salt GET herhangi bir onay oluşturmaz. v1.16: yanıttan `activity_code` ve `activity_id` kaldırıldı.
 
 ```json
 {
@@ -3172,17 +3233,26 @@ Yalnızca sahibi alabilir; takipçi için 403. Profilin seçili aktivitesini ve 
   "message": "Profil cihaz ayarları getirildi.",
   "data": {
     "profile_id": "12",
-    "activity_code": "rest",
-    "activity_id": 0,
     "config_version": 1,
     "ble_commands": [
-      "BEGIN",
-      "ACT,0",
+      "BEGIN,1",
       "HR,50,60,100,120",
       "O2,91,95",
       "GS,10,20",
-      "F1,3.0,18.0",
-      "F2,1.4,1000",
+      "F1,0,5.5,18.0",
+      "F1,1,5.5,20.0",
+      "F1,2,5.5,24.0",
+      "F1,3,5.5,20.0",
+      "F1,4,5.5,20.0",
+      "F1,5,5.5,24.0",
+      "F1,255,5.5,20.0",
+      "F2,0,1.4,5000",
+      "F2,1,1.4,5000",
+      "F2,2,1.4,5000",
+      "F2,3,1.4,5000",
+      "F2,4,1.4,5000",
+      "F2,5,1.4,5000",
+      "F2,255,1.4,5000",
       "COMMIT"
     ]
   }
@@ -3196,7 +3266,7 @@ Yalnızca sahibi alabilir; takipçi için 403. Profilin seçili aktivitesini ve 
 Yalnızca sahibi; cihaz aynı kullanıcıya ait, aktif ve şu an bu profile atanmış olmalıdır. Başkasının/pasif/emekli cihazı 404; profile atanmamış cihaz 409. `config_version` profilin güncel sürümüyle eşleşmelidir. Durum, firmware BLE yanıtını alan telefon tarafından bildirilir.
 
 1. Telefon ayar paketini alır ve BLE yazımını başlatır. Firmware `CFG_READY` yanıtını alınca aşağıdaki isteği gönderir.
-2. Sunucu profil/cihaz/atama/sürüm/aktiviteye bağlı, 5 dakika geçerli yeni `sync_id` üretir. Yeni READY önceki denemeyi geçersizleştirir.
+2. Sunucu profil/cihaz/atama/sürüme bağlı, 5 dakika geçerli yeni `sync_id` üretir. Yeni READY önceki denemeyi geçersizleştirir.
 3. Firmware `CFG_OK` veya `CFG_ERR` verince telefon aynı sürüm ve dönen `sync_id` ile sonucu bildirir.
 
 CFG_READY isteği (`sync_id` gönderilmez):
@@ -3232,7 +3302,6 @@ Yanıt:
       "profile_id": "12",
       "sync_id": "0123456789abcdef0123456789abcdef",
       "config_version": 1,
-      "activity_id": 0,
       "status": "CFG_OK",
       "expires_at": "2026-12-03T12:05:00.000Z",
       "confirmed_at": "2026-12-03T12:00:03.000Z",
@@ -3243,10 +3312,10 @@ Yanıt:
 }
 ```
 
-- READY başarı değildir; ERR başarı değildir. Yalnızca geçerli READY → OK geçişi cihazın `applied_config_version` ve `active_activity_code` alanlarını onaylı ayarla günceller.
+- READY başarı değildir; ERR başarı değildir. Yalnızca geçerli READY → OK geçişi cihazın `applied_config_version` alanını onaylı sürümle günceller. v1.16: `active_activity_code` cihazın algıladığı aktivitedir; CFG_OK onu değiştirmez ve yanıttaki `sync` nesnesinde `activity_id` yoktur.
 - Aynı bitmiş denemenin aynı sonucu idempotenttir; ERR → OK veya OK → ERR için yeni READY gerekir. Süresi dolmuş bekleyen deneme, eski token/sürüm/atama 409 döner. Hatalı durum/eksik token/sınır dışı sürüm 422.
 - Eşik PUT, profil taşıma, ayırma, devir, pasifleştirme ve profil silme eski denemeyi geçersizleştirir. Taşıma/ayırma uygulanmış sürümü de temizler. Aynı profile geri dönmek eski token'ı diriltmez.
-- Onay sonrası heartbeat farklı/null aktivite bildirirse eski onay silinir. Yeni READY/OK olmadan eski aktiviteye dönüş `config_up_to_date` üretmez. Gönderilmeyen heartbeat alanı bir değişiklik/onay anlamına gelmez.
+- Onay aktiviteye bağlı değildir: heartbeat/status ile bildirilen `active_activity_code` değişimi onayı silmez (v1.16). Gönderilmeyen heartbeat alanı bir değişiklik/onay anlamına gelmez.
 - `GET /profiles/{profile_id}/thresholds` içindeki `sync` son geçerli denemeyi, `config_up_to_date` güncel cihaz/atama/ayar uyumunu gösterir. Profilin aktif cihazı yoksa `false`.
 
 ---
@@ -3458,7 +3527,7 @@ Response:
 
 ## Ek A. Veritabanı sürümü
 
-Backend v1.15 bu sözleşmeyi uygular. Gereken veritabanı: **v2 şeması (`schema.sql`) + `003` … `014`**.
+Backend v1.16 bu sözleşmeyi uygular. Gereken veritabanı: **v2 şeması (`schema.sql`) + `003` … `015`**.
 - Kurulum ve güncelleme: `bash database/setup_local.sh`. Betik durumu algılar, yedek alır ve eksik migration'ları uygular.
 - Migration listesi, tablo değişiklikleri ve veri kuralları: [database/README.md](database/README.md).
 - Bu sözleşmede yer alan her alan bir migration ile veritabanında bulunur. Migration uygulanmadan hiçbir alan API yanıtına eklenmez.

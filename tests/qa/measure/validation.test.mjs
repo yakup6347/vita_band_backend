@@ -218,7 +218,6 @@ add(['legacy: tam 60 öğe kabul, 1 geçersiz öğe → hiçbiri kaydedilmez (in
   ['level -1', { level: -1 }, 'level'],
   ['level 1.2', { level: 1.2 }, 'level'],
   ['level "2"', { level: '2' }, 'level'],
-  ['level eksik', { level: DEL }, 'level'],
   ['activity_code geçersiz', { activity_code: 'dance' }, 'activity_code'],
   ['config_version 0', { config_version: 0 }, 'config_version'],
   ['config_version 2^32', { config_version: 4294967296 }, 'config_version'],
@@ -250,6 +249,8 @@ add(['legacy: tam 60 öğe kabul, 1 geçersiz öğe → hiçbiri kaydedilmez (in
 ].forEach(([n, over, f]) => add(batchBad(n, over, f)));
 
 add(batchOk('sınır değerleri 30/0/0', { heart_rate: 30, spo2: 0, gsr_change: 0 }, (r) => { assert.equal(Number(r.heart_rate_bpm), 30); assert.equal(Number(r.spo2_percent), 0); }));
+add(batchOk('level eksik (v1.16 opsiyonel) → saved, severity_level null', { level: DEL }, (r) => assert.equal(r.severity_level, null)));
+add(batchOk('level null (v1.16 opsiyonel) → saved, severity_level null', { level: null }, (r) => assert.equal(r.severity_level, null)));
 add(batchOk('sınır değerleri 250/100/999', { heart_rate: 250, spo2: 100, gsr_change: 999 }));
 add(batchOk('tümü null (geçersiz paket) → valid=false', { heart_rate: null, spo2: null, gsr_change: null }, (r) => {
   assert.equal(r.heart_rate_valid, 0); assert.equal(r.spo2_valid, 0); assert.equal(r.gsr_baseline_valid, 0); assert.equal(r.heart_rate_bpm, null);

@@ -110,13 +110,16 @@ export class EventService {
     // Sıralama özgün gözlem zamanıyla yapılır; kırpma farklı gelecek örneklerini eşitlememeli.
     // Kabul edilen saat sapması readClientTimestamp tarafından en fazla 5 dakika ile sınırlanır.
     const observedAt = input.observedAt;
+    // SOS ve telefonun bildirdiği düşme (firmware v4 E,FALL) ayrık cihaz olaylarıdır: daha yeni bir ölçüm
+    // işlenmiş olsa da (ör. bağlantı kopukken kuyrukta bekleyen olay) reddedilmez (v1.16).
+    const discrete = eventType === 'manual_sos' || (input.source === 'phone' && eventType === 'fall');
     const [[state]] = await conn.execute('SELECT * FROM event_conditions WHERE scope_key = ? AND event_type = ? AND is_test = ? FOR UPDATE',[scopeKey,eventType,isTest?1:0]);
-    if (state && eventType !== 'manual_sos' && observedAt.getTime() < new Date(toIsoUtc(state.last_observed_at)).getTime()) {
+    if (state && !discrete && observedAt.getTime() < new Date(toIsoUtc(state.last_observed_at)).getTime()) {
       if (input.source === 'phone') throw conflict('Daha yeni bir koşul gözlemi var; eski olay yeni alarm başlatamaz.');
       return {row:state.event_id ? await getEventRow(conn,state.event_id) : null,created:false,ignored:true};
     }
     const prior = state?.event_id ? await getEventRow(conn,state.event_id) : null;
-    if (state && eventType !== 'manual_sos' && observedAt.getTime() === new Date(toIsoUtc(state.last_observed_at)).getTime()) {
+    if (state && !discrete && observedAt.getTime() === new Date(toIsoUtc(state.last_observed_at)).getTime()) {
       if (!prior || severity === null) {
         if (input.source === 'phone') throw conflict('Aynı zamanda daha önce işlenmiş normal gözlem var.');
         return {row:prior,created:false,ignored:true};
@@ -195,7 +198,8 @@ export class EventService {
     else if (typeof eventKey === 'string' && /^srv-/i.test(eventKey)) e.add('event_key','srv- öneki sunucu ölçüm olayları için ayrılmıştır.');
     if (!PHONE_EVENT_TYPES.includes(body.event_type)) e.add('event_type',`Telefon yalnızca ${PHONE_EVENT_TYPES.join(', ')} gönderebilir.`);
     const detectedAt = readClientTimestamp(e,body,'detected_at');
-    const activityCode = readActivityCode(e,body,'activity_code');
+    // Firmware v4 olay paketindeki aktivite 255 (belirsiz) olabilir: null veya gönderilmemiş kabul edilir (v1.16).
+    const activityCode = readActivityCode(e,body,'activity_code',{optional:true});
     const sampleId = readString(e,body,'measurement_sample_id',{max:64,optional:true});
     const description = readString(e,body,'description',{max:500,optional:true});
     e.throwIfAny('Olay verisi doğrulanamadı.');
@@ -277,8 +281,9 @@ export class EventService {
       await conn.execute('UPDATE events SET status = ?,resolved_at = UTC_TIMESTAMP(3),resolution_reason = ? WHERE id = ?',[action==='cancel'?'cancelled':'resolved',reason,eventId]);
       await conn.execute("UPDATE notifications SET status = 'cancelled' WHERE event_id = ? AND status IN ('queued','sending')",[eventId]);
       await closeCancelledDeliveries(conn,{eventId},'EVENT_CLOSED');
-      // SOS ayrı bir düğme çağrısıdır. Kapatıldıktan sonraki yeni anahtar yeni çağrı açabilir.
-      if (row.event_type === 'manual_sos') {
+      // SOS ayrı bir düğme çağrısıdır; düşme de firmware v4'te ayrık cihaz olayıdır (E,FALL). Kapatıldıktan
+      // sonraki yeni anahtar yeni alarm açabilir.
+      if (row.event_type === 'manual_sos' || row.event_type === 'fall') {
         await conn.execute('UPDATE events SET condition_cleared_at = UTC_TIMESTAMP(3) WHERE id = ?',[eventId]);
         await conn.execute('UPDATE event_conditions SET event_id = NULL WHERE event_id = ?',[eventId]);
       }

@@ -22,7 +22,7 @@ T('READY: 200, 32-hex sync_id, ~5 dk geçerlilik, onaysız, config_up_to_date=fa
   assert.equal(s.device_id, u.deviceId);
   assert.equal(s.profile_id, u.profileId);
   assert.equal(s.config_version, 1);
-  assert.equal(s.activity_id, 0);
+  assert.ok(!('activity_id' in s), 'v1.16: sync nesnesinde activity_id yok');
   const dt = new Date(s.expires_at).getTime() - Date.now();
   assert.ok(dt > 4.5 * 60000 && dt <= 5 * 60000 + 2000, `expires dt=${dt}`);
   assert.equal(r.json.data.config_up_to_date, false);
@@ -34,7 +34,7 @@ T('READY: 200, 32-hex sync_id, ~5 dk geçerlilik, onaysız, config_up_to_date=fa
   assert.equal(g.config_up_to_date, false);
 });
 
-T('READY -> OK: config_up_to_date true, cihaz applied_config_version/active_activity_code güncellenir', async () => {
+T('READY -> OK: config_up_to_date true, cihaz yalnız applied_config_version güncellenir (active_activity_code değişmez)', async () => {
   const u = await ownerWithDevice();
   await putProfile(u, u.profileId, cfg({ activity_id: 2 }));
   const v = await ver(u);
@@ -43,12 +43,12 @@ T('READY -> OK: config_up_to_date true, cihaz applied_config_version/active_acti
   assert.equal(o.status, 200, o.text);
   assert.equal(o.json.data.sync.status, 'CFG_OK');
   assert.ok(o.json.data.sync.confirmed_at);
-  assert.equal(o.json.data.sync.activity_id, 2);
+  assert.ok(!('activity_id' in o.json.data.sync));
   assert.equal(o.json.data.sync.sync_id, r.json.data.sync.sync_id);
   assert.equal(o.json.data.config_up_to_date, true);
   const d = await dev(u);
   assert.equal(d.applied_config_version, v);
-  assert.equal(d.active_activity_code, 'fast_walk');
+  assert.equal(d.active_activity_code, null, 'CFG_OK active_activity_code değiştirmez');
   assert.equal((await getProfile(u, u.profileId)).json.data.config_up_to_date, true);
 });
 
@@ -229,14 +229,14 @@ T('Legacy düşme/eşik PUT da sync kaydını geçersiz kılar', async () => {
   assert.equal((await getProfile(u, u.profileId)).json.data.config_up_to_date, false);
 });
 
-T('Aktivite değişimi (PUT activity_id): önceki onay geçersiz; yeni OK active_activity_code günceller', async () => {
+T('Aktivite değişimi (PUT activity_id): sürüm artışı önceki onayı bayatlatır; yeni OK active_activity_code değiştirmez', async () => {
   const u = await ownerWithDevice();
   await ok(u);
-  assert.equal((await dev(u)).active_activity_code, 'rest');
+  const before = (await dev(u)).active_activity_code;
   await putProfile(u, u.profileId, cfg({ activity_id: 4 }));
   assert.equal((await getProfile(u, u.profileId)).json.data.config_up_to_date, false);
   await ok(u);
-  assert.equal((await dev(u)).active_activity_code, 'carry_swing');
+  assert.equal((await dev(u)).active_activity_code, before, 'CFG_OK active_activity_code değiştirmez');
   assert.equal((await getProfile(u, u.profileId)).json.data.config_up_to_date, true);
 });
 
@@ -275,26 +275,24 @@ T('Heartbeat: onay sonrası alan göndermeyen heartbeat onayı korur; aynı akti
   assert.equal((await getProfile(u, u.profileId)).json.data.config_up_to_date, true);
 });
 
-T('Heartbeat: onaydan sonra farklı aktivite bildirimi onayı siler; eski aktiviteye dönüş diriltmez', async () => {
+T('Heartbeat: onaydan sonra farklı aktivite bildirimi onayı silmez (v1.16)', async () => {
   const u = await ownerWithDevice();
   await ok(u);
   const h = await heartbeat(u, u.deviceId, { active_activity_code: 'stairs' });
-  assert.equal(h.json.data.config_up_to_date, false);
-  assert.equal((await getProfile(u, u.profileId)).json.data.sync, null, 'eski onay silinir');
+  assert.equal(h.json.data.config_up_to_date, true);
+  assert.ok((await getProfile(u, u.profileId)).json.data.sync, 'onay korunur');
   const back = await heartbeat(u, u.deviceId, { active_activity_code: 'rest' });
-  assert.equal(back.json.data.config_up_to_date, false, 'eski aktiviteye dönüş başarı üretmez');
-  assert.equal((await getProfile(u, u.profileId)).json.data.config_up_to_date, false);
-  await ok(u);
+  assert.equal(back.json.data.config_up_to_date, true);
   assert.equal((await getProfile(u, u.profileId)).json.data.config_up_to_date, true);
 });
 
-T('Heartbeat: active_activity_code null onayı siler', async () => {
+T('Heartbeat: active_activity_code null onayı silmez (v1.16)', async () => {
   const u = await ownerWithDevice();
   await ok(u);
   const h = await heartbeat(u, u.deviceId, { active_activity_code: null });
-  assert.equal(h.json.data.config_up_to_date, false);
-  assert.equal((await getProfile(u, u.profileId)).json.data.config_up_to_date, false);
-  assert.equal((await heartbeat(u, u.deviceId, { active_activity_code: 'rest' })).json.data.config_up_to_date, false);
+  assert.equal(h.json.data.config_up_to_date, true);
+  assert.equal((await getProfile(u, u.profileId)).json.data.config_up_to_date, true);
+  assert.equal((await heartbeat(u, u.deviceId, { active_activity_code: 'rest' })).json.data.config_up_to_date, true);
 });
 
 T('Heartbeat: applied_config_version null veya farklı sayı onaylı sürümü değiştirmez/silmez', async () => {
@@ -485,7 +483,7 @@ T('GET profil thresholds: sync alan şekli ve zaman damgaları ISO', async () =>
   const u = await ownerWithDevice();
   await ok(u);
   const s = (await getProfile(u, u.profileId)).json.data.sync;
-  assert.deepEqual(Object.keys(s).sort(), ['activity_id', 'config_version', 'confirmed_at', 'device_id', 'expires_at', 'profile_id', 'status', 'sync_id', 'updated_at']);
+  assert.deepEqual(Object.keys(s).sort(), ['config_version', 'confirmed_at', 'device_id', 'expires_at', 'profile_id', 'status', 'sync_id', 'updated_at']);
   for (const k of ['expires_at', 'confirmed_at', 'updated_at']) assert.match(s[k], /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
 });
 

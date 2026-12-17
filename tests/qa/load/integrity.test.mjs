@@ -25,7 +25,7 @@ cases.push(['I3 veritabanı ölçeği (bilgi): satır sayıları', async () => {
   const t = await q("SELECT TABLE_NAME t, TABLE_ROWS r FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_ROWS > 0 ORDER BY TABLE_ROWS DESC");
   console.log('      ' + t.map((x) => `${x.t}=${x.r}`).join(' '));
   const sm = await qOne('SELECT MAX(version) v FROM schema_migrations');
-  assert.equal(sm.v, '014_precision_and_sample_collation');
+  assert.equal(sm.v, '015_firmware_v4_fall_slots');
 }]);
 
 cases.push(['I4 negatif kontrol: denetim sorguları bilerek bozulan veriyi yakalar (transaction, geri alınır)', async () => {

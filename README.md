@@ -1,4 +1,4 @@
-# ÜLGEN — Akıllı Sağlık Bilekliği Backend API (v1.15)
+# ÜLGEN — Akıllı Sağlık Bilekliği Backend API (v1.16)
 
 ÜLGEN akıllı sağlık bilekliği projesinin backend'i: Node.js (saf JavaScript, ES Modules) + Express + MySQL (`mysql2/promise`).
 
@@ -13,7 +13,7 @@ ESP32'de Wi-Fi yoktur. Bütün istekleri oturum açmış kullanıcının telefon
 | Dosya | İçerik |
 |---|---|
 | [endpoint.md](endpoint.md) | **API sözleşmesi**: tüm uçlar, alanlar, örnekler, hata kodları. Tek doğruluk kaynağı |
-| [database/README.md](database/README.md) | Veritabanı: kurulum, migration listesi (001–014), veri kuralları |
+| [database/README.md](database/README.md) | Veritabanı: kurulum, migration listesi (001–015), veri kuralları |
 | [GELISTIRME_DURUMU.md](GELISTIRME_DURUMU.md) | Durum: adımlar, açık işler, kararlar, push kontrol listesi, sürüm geçmişi |
 | [AGENTS.md](AGENTS.md) | Ajan ve geliştirici kuralları (güvenlik, test, değişiklik akışı) |
 

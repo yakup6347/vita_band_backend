@@ -72,12 +72,37 @@ export const DEFAULT_THRESHOLDS = {
   gsr_high_delta_pct: 20,
 };
 
-export const DEFAULT_FALL_THRESHOLD = {
-  freefall_threshold_mps2: 3.0,
-  impact_threshold_mps2: 18.0,
+// Firmware v4 (2026-12-16): cihaz aktiviteyi kendisi sınıflandırır (0-5); emin değilse 255 bildirir.
+// 255 yuvasının düşme eşikleri 'general' kodunda tutulur (migration 015). Ölçüm/olayda 255 → activity_code null.
+export const GENERAL_FALL_CODE = 'general';
+export const FALL_ACTIVITY_CODES = [...ACTIVITY_CODES, GENERAL_FALL_CODE];
+// Cihazın tuttuğu 7 düşme yuvası: [BLE kimliği, kod]. 6-8 numaralı kodların cihazda yuvası yoktur.
+export const FIRMWARE_FALL_SLOTS = [
+  [0, 'rest'],
+  [1, 'slow_walk'],
+  [2, 'fast_walk'],
+  [3, 'sit_stand'],
+  [4, 'carry_swing'],
+  [5, 'stairs'],
+  [255, GENERAL_FALL_CODE],
+];
+export const fallActivityId = (code) => (code === GENERAL_FALL_CODE ? 255 : ACTIVITY_CODES.indexOf(code));
+export const fallCodeFromId = (id) => (id === 255 ? GENERAL_FALL_CODE : ACTIVITY_CODES[id]);
+
+export const FALL_FIELDS = ['freefall_threshold_mps2', 'impact_threshold_mps2', 'still_std_threshold_mps2', 'still_duration_ms'];
+
+// Firmware v4 defaultConfig(): serbest düşüş 5.5, darbe sınıfa göre, hareketsizlik 1.4 / 5000 ms.
+const FIRMWARE_IMPACT_MPS2 = { rest: 18, slow_walk: 20, fast_walk: 24, sit_stand: 20, carry_swing: 20, stairs: 24 };
+export const defaultFallThreshold = (code) => ({
+  freefall_threshold_mps2: 5.5,
+  impact_threshold_mps2: FIRMWARE_IMPACT_MPS2[code] ?? 20,
   still_std_threshold_mps2: 1.4,
-  still_duration_ms: 1000,
-};
+  still_duration_ms: 5000,
+});
+
+// Sunucu tarafı kritik kalıcılığı (level gönderilmediğinde, endpoint.md §7.2)
+export const CRITICAL_PERSIST_MS = 5000;
+export const CRITICAL_PERSIST_MAX_GAP_MS = 2500;
 
 // Zaman kuralları (endpoint.md §13)
 export const TIME_RULES = {

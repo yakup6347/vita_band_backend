@@ -2,12 +2,12 @@ import crypto from 'node:crypto';
 import pool from '../config/db.js';
 import { withTransaction } from '../utils/db.js';
 import { AppError } from '../middlewares/error.middleware.js';
-import { ACTIVITY_CODES, DEFAULT_FALL_THRESHOLD, ERROR_CODES, HTTP_STATUS, MAX_CONFIG_VERSION } from '../constants/index.js';
+import { ERROR_CODES, FALL_ACTIVITY_CODES, HTTP_STATUS, MAX_CONFIG_VERSION, fallActivityId, fallCodeFromId } from '../constants/index.js';
 import { isIdString, toIsoUtc, toStringId } from '../utils/apiResponse.js';
 import { FieldErrors, readNumber } from '../utils/validation.js';
 import { lockUserRow } from './assignment.helpers.js';
 import { profileVisibility, readableProfile } from './read-scope.js';
-import { THRESHOLD_FIELDS, FALL_FIELDS, ensureUserConfig, validateThresholdBody, validateFallBody, formatThreshold, formatFallThreshold, buildDeviceConfig } from './threshold.service.js';
+import { THRESHOLD_FIELDS, FALL_FIELDS, ensureUserConfig, validateThresholdBody, validateFallBody, formatThreshold, formatFallThreshold, assertDeviceConfigValid } from './threshold.service.js';
 
 const conflict = message => new AppError(message, HTTP_STATUS.CONFLICT, ERROR_CODES.CONFLICT);
 const missing = () => new AppError('Profil bulunamadı.', HTTP_STATUS.NOT_FOUND, ERROR_CODES.NOT_FOUND);
@@ -45,14 +45,14 @@ const formatSync = row => row ? {
   profile_id: toStringId(row.profile_id),
   sync_id: row.sync_id,
   config_version: Number(row.config_version),
-  activity_id: ACTIVITY_CODES.indexOf(row.activity_code),
   status: row.status,
   expires_at: toIsoUtc(row.expires_at),
   confirmed_at: toIsoUtc(row.confirmed_at),
   updated_at: toIsoUtc(row.updated_at),
 } : null;
 
-// Sadece eşleşen atama/sürüm/aktivite için CFG_OK başarıdır; heartbeat beyanı başarı üretemez.
+// Sadece eşleşen atama/sürüm için CFG_OK başarıdır; heartbeat beyanı başarı üretemez.
+// Firmware v4 tüm aktivite yuvalarını tek pakette aldığından onay aktiviteye bağlı değildir (v1.16).
 export const deviceSyncState = async (conn, device) => {
   if (device.profile_id === null) return false;
   const [[row]] = await conn.execute(`SELECT 1 ok FROM device_config_sync s
@@ -61,9 +61,8 @@ export const deviceSyncState = async (conn, device) => {
       AND a.profile_id = s.profile_id AND a.user_id = s.user_id AND a.unassigned_at IS NULL
     JOIN profiles p ON p.id = s.profile_id AND p.user_id = s.user_id AND p.deleted_at IS NULL
     WHERE s.device_id = ? AND s.user_id = ? AND s.profile_id = ? AND s.status = 'CFG_OK'
-      AND s.config_version = t.config_version AND s.activity_code = t.activity_code
-      AND s.config_version = ? AND s.activity_code = ?`,
-  [device.id,device.user_id,device.profile_id,device.applied_config_version,device.active_activity_code]);
+      AND s.config_version = t.config_version AND s.config_version = ?`,
+  [device.id,device.user_id,device.profile_id,device.applied_config_version]);
   return Boolean(row);
 };
 
@@ -73,14 +72,7 @@ const bumpVersion = async (conn, profileId) => {
   await conn.execute('DELETE FROM device_config_sync WHERE profile_id = ?', [profileId]);
 };
 
-const validDeviceConfig = (t, f, activityCode) => {
-  try { validateThresholdBody({...t,is_enabled:Number(t.is_enabled) === 1}); validateFallBody(f || {}); }
-  catch (err) {
-    if (err instanceof AppError) throw new AppError('Cihaz ayarları eksik veya firmware aralığı dışında; profil eşiklerini güncelleyin.', HTTP_STATUS.CONFLICT, ERROR_CODES.CONFLICT, err.details);
-    throw err;
-  }
-  return buildDeviceConfig(t,f,activityCode);
-};
+const fallList = falls => FALL_ACTIVITY_CODES.map(c => falls.find(f => f.activity_code === c)).filter(Boolean);
 
 export class ProfileConfigService {
   static async get(viewerId, profileId) {
@@ -92,7 +84,7 @@ export class ProfileConfigService {
       const [[device]] = await conn.execute('SELECT * FROM devices WHERE profile_id = ? AND user_id = ? AND is_active = TRUE AND retired_at IS NULL',[profileId,p.user_id]);
       return {
         ...formatThreshold(t), profile_id: toStringId(p.id),
-        activity_id: ACTIVITY_CODES.indexOf(t.activity_code), activity_code: t.activity_code,
+        activity_id: fallActivityId(t.activity_code), activity_code: t.activity_code,
         fall_thresholds: formatFallThreshold(falls.find(f => f.activity_code === t.activity_code)),
         sync: formatSync(sync), config_up_to_date: device ? await deviceSyncState(conn,device) : false,
       };
@@ -103,15 +95,17 @@ export class ProfileConfigService {
     validateProfileId(profileId);
     const v = validateThresholdBody(body);
     const e = new FieldErrors();
-    const activityId = readNumber(e,body,'activity_id',{min:0,max:ACTIVITY_CODES.length-1,integer:true});
+    const activityId = readNumber(e,body,'activity_id',{min:0,max:255,integer:true});
+    if (activityId !== undefined && !fallCodeFromId(activityId)) e.add('activity_id','0-8 veya 255 (genel yuva) olmalıdır.');
     e.throwIfAny();
+    const activityCode = fallCodeFromId(activityId);
     const fall = validateFallBody(body.fall_thresholds || {});
     return withTransaction(async conn => {
       await lockOwner(conn,userId);
       await ownProfile(conn,userId,profileId);
       await bumpVersion(conn,profileId);
-      await conn.execute(`UPDATE profile_thresholds SET ${THRESHOLD_FIELDS.map(f => `${f} = ?`).join(',')},is_enabled = ?,activity_code = ? WHERE profile_id = ?`, [...THRESHOLD_FIELDS.map(f => v[f]),v.is_enabled ? 1 : 0,ACTIVITY_CODES[activityId],profileId]);
-      await conn.execute(`UPDATE profile_fall_thresholds SET ${FALL_FIELDS.map(f => `${f} = ?`).join(',')},config_version = (SELECT config_version FROM profile_thresholds WHERE profile_id = ?) WHERE profile_id = ? AND activity_code = ?`, [...FALL_FIELDS.map(f => fall[f]),profileId,profileId,ACTIVITY_CODES[activityId]]);
+      await conn.execute(`UPDATE profile_thresholds SET ${THRESHOLD_FIELDS.map(f => `${f} = ?`).join(',')},is_enabled = ?,activity_code = ? WHERE profile_id = ?`, [...THRESHOLD_FIELDS.map(f => v[f]),v.is_enabled ? 1 : 0,activityCode,profileId]);
+      await conn.execute(`UPDATE profile_fall_thresholds SET ${FALL_FIELDS.map(f => `${f} = ?`).join(',')},config_version = (SELECT config_version FROM profile_thresholds WHERE profile_id = ?) WHERE profile_id = ? AND activity_code = ?`, [...FALL_FIELDS.map(f => fall[f]),profileId,profileId,activityCode]);
       const {t,falls} = await rowsFor(conn,profileId);
       return {...formatThreshold(t),profile_id:String(profileId),activity_id:activityId,activity_code:t.activity_code,fall_thresholds:formatFallThreshold(falls.find(f => f.activity_code === t.activity_code)),sync:null,config_up_to_date:false};
     });
@@ -123,7 +117,7 @@ export class ProfileConfigService {
       await lockOwner(conn,userId);
       await ownProfile(conn,userId,profileId);
       const {t,falls} = await rowsFor(conn,profileId);
-      return {profile_id:String(profileId),...validDeviceConfig(t,falls.find(f => f.activity_code === t.activity_code),t.activity_code)};
+      return {profile_id:String(profileId),...assertDeviceConfigValid(t,falls)};
     });
   }
 
@@ -146,19 +140,20 @@ export class ProfileConfigService {
       const [[assignment]] = await conn.execute('SELECT id FROM device_assignments WHERE device_id = ? AND profile_id = ? AND user_id = ? AND unassigned_at IS NULL',[device.id,profileId,userId]);
       if (!assignment) throw conflict('Aktif atama bulunamadı.');
       if (body.status === 'CFG_READY') {
-        validDeviceConfig(t,falls.find(f => f.activity_code === t.activity_code),t.activity_code);
+        assertDeviceConfigValid(t,falls);
         const token = crypto.randomBytes(16).toString('hex');
         await conn.execute('DELETE FROM device_config_sync WHERE device_id = ?',[device.id]);
         await conn.execute(`INSERT INTO device_config_sync (device_id,user_id,profile_id,assignment_id,sync_id,config_version,activity_code,status,expires_at)
           VALUES (?,?,?,?,?,?,?,'CFG_READY',UTC_TIMESTAMP(3)+INTERVAL 5 MINUTE)`,[device.id,userId,profileId,assignment.id,token,version,t.activity_code]);
       } else {
         const [[current]] = await conn.execute('SELECT *, expires_at <= UTC_TIMESTAMP(3) expired FROM device_config_sync WHERE device_id = ? FOR UPDATE',[device.id]);
-        if (!current || current.sync_id !== body.sync_id || String(current.assignment_id) !== String(assignment.id) || String(current.profile_id) !== String(profileId) || Number(current.config_version) !== version || current.activity_code !== t.activity_code) throw conflict('Senkronizasyon denemesi artık geçerli değil.');
+        if (!current || current.sync_id !== body.sync_id || String(current.assignment_id) !== String(assignment.id) || String(current.profile_id) !== String(profileId) || Number(current.config_version) !== version) throw conflict('Senkronizasyon denemesi artık geçerli değil.');
         if (current.status !== 'CFG_READY' && current.status !== body.status) throw conflict('Tamamlanmış senkronizasyonun sonucu değiştirilemez.');
         if (current.status === 'CFG_READY') {
           if (Number(current.expired)) throw conflict('Senkronizasyon süresi doldu; yeniden CFG_READY gönderin.');
           await conn.execute(`UPDATE device_config_sync SET status = ?, confirmed_at = ${body.status === 'CFG_OK' ? 'UTC_TIMESTAMP(3)' : 'NULL'} WHERE device_id = ?`,[body.status,device.id]);
-          if (body.status === 'CFG_OK') await conn.execute('UPDATE devices SET applied_config_version = ?,active_activity_code = ? WHERE id = ?',[version,t.activity_code,device.id]);
+          // active_activity_code artık cihazın algıladığı aktivitedir (heartbeat); ayar onayı onu değiştirmez.
+          if (body.status === 'CFG_OK') await conn.execute('UPDATE devices SET applied_config_version = ? WHERE id = ?',[version,device.id]);
         }
       }
       const [[row]] = await conn.execute('SELECT * FROM device_config_sync WHERE device_id = ?',[device.id]);
@@ -187,18 +182,18 @@ export class ProfileConfigService {
       await readableProfile(viewerId,profileId,conn);
       const {t,falls} = await rowsFor(conn,profileId);
       if (kind === 'thresholds') return formatThreshold(t);
-      if (kind === 'fall-list') return {config_version:Number(t.config_version),fall_thresholds:ACTIVITY_CODES.map(c => falls.find(f => f.activity_code === c)).map(f => formatFallThreshold(f))};
-      if (!ACTIVITY_CODES.includes(activityCode)) throw new AppError('Aktivite kodu bulunamadı.',HTTP_STATUS.NOT_FOUND,ERROR_CODES.NOT_FOUND);
+      if (kind === 'fall-list') return {config_version:Number(t.config_version),fall_thresholds:fallList(falls).map(f => formatFallThreshold(f))};
+      if (!FALL_ACTIVITY_CODES.includes(activityCode)) throw new AppError('Aktivite kodu bulunamadı.',HTTP_STATUS.NOT_FOUND,ERROR_CODES.NOT_FOUND);
       const f = falls.find(f => f.activity_code === activityCode);
       if (kind === 'fall') return formatFallThreshold({...f,config_version:t.config_version},{withVersion:true});
-      // Salt GET farklı bir aktiviteyi uygulandı/başarılı olarak işaretlemez.
-      return validDeviceConfig(t,f,activityCode);
+      // Salt GET onay üretmez. Paket tüm firmware yuvalarını içerir; yol parametresi yalnız doğrulanır.
+      return assertDeviceConfigValid(t,falls);
     });
   }
 
   static async legacyWrite(userId, profileId, kind, body, activityCode) {
     const v = kind === 'thresholds' ? validateThresholdBody(body || {}) : validateFallBody(body || {});
-    if (kind !== 'thresholds' && !ACTIVITY_CODES.includes(activityCode)) throw new AppError('Aktivite kodu bulunamadı.',HTTP_STATUS.NOT_FOUND,ERROR_CODES.NOT_FOUND);
+    if (kind !== 'thresholds' && !FALL_ACTIVITY_CODES.includes(activityCode)) throw new AppError('Aktivite kodu bulunamadı.',HTTP_STATUS.NOT_FOUND,ERROR_CODES.NOT_FOUND);
     return withTransaction(async conn => {
       await lockOwner(conn,userId);
       await ownProfile(conn,userId,profileId);

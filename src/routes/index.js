@@ -22,8 +22,8 @@ router.get('/health', (_req, res) => {
     res,
     {
       status: 'ok',
-      project: 'ÜLGEN Backend API v1.15 (Node.js + Pure JS + MySQL)',
-      version: '1.15.0',
+      project: 'ÜLGEN Backend API v1.16 (Node.js + Pure JS + MySQL)',
+      version: '1.16.0',
       timestamp: new Date().toISOString(),
     },
     'Servis sağlıklı.'

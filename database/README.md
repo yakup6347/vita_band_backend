@@ -1,6 +1,6 @@
 # ÜLGEN veritabanı
 
-MySQL 8+ (yerelde 8.0.46 ve 9.4 ile doğrulandı). Tüm bağlantılar UTC kullanır (`time_zone = '+00:00'`). Güncel şema: **v2 (`schema.sql`) + migration `003`–`014`, 27 tablo**.
+MySQL 8+ (yerelde 8.0.46 ve 9.4 ile doğrulandı). Tüm bağlantılar UTC kullanır (`time_zone = '+00:00'`). Güncel şema: **v2 (`schema.sql`) + migration `003`–`015`, 27 tablo**.
 
 Bu dosya veritabanıyla ilgili tek kaynaktır: kurulum, migration listesi, veri kuralları ve doğrulama geçmişi. API alanları için [endpoint.md](../endpoint.md), proje durumu için [GELISTIRME_DURUMU.md](../GELISTIRME_DURUMU.md).
 
@@ -11,7 +11,7 @@ Bu dosya veritabanıyla ilgili tek kaynaktır: kurulum, migration listesi, veri 
 | `schema.sql` | DB ekibinin v2 şeması (kayıt, `CREATE DATABASE`, `DROP` içermez). **Değiştirilmez**; boş kurulumda ilk adımdır |
 | `migrations/001_…` | v1 şeması; yalnızca tarihçe |
 | `migrations/002_…` | v1 → v2 birleşik geçişi (DB ekibi) |
-| `migrations/003_…` – `014_…` | Backend geçişleri (aşağıdaki tablo) |
+| `migrations/003_…` – `015_…` | Backend geçişleri (aşağıdaki tablo) |
 | `setup_local.sh` | Kurulum/güncelleme betiği (aşağıda) |
 | `preflight.sql` | v1 → v2 öncesi salt okunur uyumluluk kontrolü |
 | `sample_data.sql` | Yalnızca izole, boş kurulum için örnek veri. Asıl veritabanına yüklenmez; sahte hesaplar pasiftir |
@@ -40,9 +40,9 @@ Elle uygulama sırası (her dosya **bir kez**):
 
 | Veritabanı durumu | Uygulanacak dosyalar |
 |---|---|
-| Boş | `schema.sql` → `003` → `004` → … → `014` |
-| v1 | `preflight.sql` (kontrol) → `002` → `003` → … → `014` |
-| v2 (002 uygulanmış) | `003` → … → `014` |
+| Boş | `schema.sql` → `003` → `004` → … → `015` |
+| v1 | `preflight.sql` (kontrol) → `002` → `003` → … → `015` |
+| v2 (002 uygulanmış) | `003` → … → `015` |
 | 003 veya sonrası | `schema_migrations` tablosunda olmayanlar, sırayla |
 
 **Uyarılar**
@@ -69,6 +69,7 @@ Elle uygulama sırası (her dosya **bir kez**):
 | 012 | 1.13 | BLE bağlantı durumu: `devices` durum sütunları, `device_connection_events` |
 | 013 | 1.14 | Hesap silme (`users.deleted_at`, `data_purged_at`), `app_versions`, `support_tickets` |
 | 014 | 1.15 | `devices.last_seen_at` → `DATETIME(3)`; `measurements.sample_id`, `users.email`, `device_transfers.to_email` harmanlaması `utf8mb4_0900_as_ci` |
+| 015 | 1.16 | Firmware v4 genel düşme yuvası: dört aktivite CHECK'ine `general` eklenir; mevcut düşme satırı olan her hesap ve her profil için varsayılan `general` satırı (5.5 / 20.0 / 1.4 / 5000) |
 
 ### 3.1. v2 temel şeması (`schema.sql`, `002`)
 
@@ -125,6 +126,10 @@ Elle uygulama sırası (her dosya **bir kez**):
   - `measurements.sample_id` büyük/küçük harfe duyarsız, aksana duyarlı karşılaştırılır (`e` ≠ `é`). Yeni eşitlik eskisinden daha ince olduğu için mevcut satırlarda `uq_measurements_sample` çakışması oluşamaz.
   - `users.email` ve `device_transfers.to_email` aksana duyarlı olur: `josé@…` ile `jose@…` artık aynı hesap sayılmaz (önceden aksanlı adresle diğer hesaba giriş yapılabiliyordu). Adresler küçük harfle saklandığından büyük/küçük harf davranışı değişmez.
   - Yalnızca dört `ALTER TABLE ... MODIFY COLUMN`; tablo yeniden yazılır, büyük `measurements` tablosunda kısa süreli kilit beklenir.
+- **015:**
+  - `fall_thresholds`, `profile_fall_thresholds`, `profile_thresholds` ve `device_config_sync` aktivite CHECK'leri yeniden kurulur; liste `general` (firmware 255 yuvası) ile genişler.
+  - `general` satırı yalnızca eksikse eklenir (`INSERT IGNORE`): `thresholds` satırı ve en az bir düşme satırı olan hesaba, her `profile_thresholds` satırı için profile. `config_version` sahibin güncel sürümünü alır; böylece cihaz onayı bayatlamaz.
+  - Mevcut satırlar ve sürümler değişmez; bilinmeyen değer uydurulmaz, yalnız firmware varsayılanı yazılır.
 
 ### 3.3. Kişisel veri ve hesap silme (013)
 
@@ -181,4 +186,5 @@ Politika [endpoint.md §3.15](../endpoint.md) içinde. Veritabanı açısından:
   - Asıl `ulgen` veritabanında preflight temiz çıktı. Migration sonrası audit'te kayıt sayıları korunmuştu, devre dışı CHECK ve olay ilişki uyumsuzluğu yoktu.
   - Bu doğrulama API, mobil veya cihaz entegrasyonunu kapsamaz.
 - **Backend migration'ları (003–013):** Her biri önce izole bir MySQL örneğinde boş kurulumla (`schema.sql` + migration'lar) ve dolu bir kopyada denendi, sonra `setup_local.sh` ile gerçek `ulgen` ve `ulgen_test` veritabanlarına uygulandı. Adım bazlı sonuçlar [GELISTIRME_DURUMU.md](../GELISTIRME_DURUMU.md) içindedir.
+- **015 (17 Aralık 2026):** İzole MySQL 8.0.46'da boş kurulumla ve örnek veriyle (özel eşikli hesap, düşme satırlı/satırsız profiller) denendi: yalnız eksik `general` satırları eklendi, mevcut satırlar ve sürümler değişmedi, geçersiz kod CHECK ile reddedildi. Tüm test ve QA paketleri 015 uygulanmış şemada geçti. **Gerçek veritabanlarına henüz uygulanmadı.**
 - **014 (4 Aralık 2026):** İzole MySQL 8.0.46'da boş kurulumla ve QA yük testi verisiyle (~320 bin ölçüm) denendi; tüm test paketleri 014 uygulanmış şemada geçti. **Gerçek `ulgen` ve `ulgen_test` veritabanlarına henüz uygulanmadı** (`bash database/setup_local.sh` bekliyor).

@@ -435,19 +435,12 @@ const readStatusSnapshot = (e, body) => {
   return { sets, params, activityChanged };
 };
 
-const applyStatusSnapshot = async (conn, deviceId, { sets, params, activityChanged }) => {
+const applyStatusSnapshot = async (conn, deviceId, { sets, params }) => {
   await conn.execute(
     `UPDATE devices SET ${[...sets, 'last_seen_at = UTC_TIMESTAMP()', 'last_status_at = UTC_TIMESTAMP(3)'].join(', ')} WHERE id = ?`,
     [...params, deviceId]
   );
-  // Onaydan sonra farklı/ bilinmeyen aktivite bildirilirse eski onay tekrar dirilmez.
-  if (activityChanged) {
-    await conn.execute(
-      `DELETE s FROM device_config_sync s JOIN devices d ON d.id = s.device_id
-       WHERE s.device_id = ? AND s.status = 'CFG_OK' AND NOT (s.activity_code <=> d.active_activity_code)`,
-      [deviceId]
-    );
-  }
+  // v1.16: active_activity_code cihazın algıladığı aktivitedir; ayar onayını (device_config_sync) etkilemez.
 };
 
 // Gövde dizi veya ilkel değer olamaz (POST /measurements ile aynı kural, endpoint.md §1).
