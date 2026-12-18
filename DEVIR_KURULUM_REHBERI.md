@@ -72,6 +72,23 @@ Firebase servis hesabı anahtarı depo dışında güvenli bir konumdan okunmal�
 - `FCM_MOBIL_ENTEGRASYON_REHBERI.md` – Flutter/FCM entegrasyon rehberi
 - `Firmware/main.cpp` – firmware v4 kaynak kodu
 
+GitHub'dan `git pull` yapıldığında bu dosyaların tamamı ve aşağıdaki testler gelir:
+
+- `tests/api.test.js` – API entegrasyon testleri
+- `tests/fcm.transport.test.js` – FCM taşıma katmanı testleri
+- `tests/contract.check.mjs` – API sözleşme kontrolü
+- `tests/*-migration.check.mjs` – migration kontrolleri
+- `tests/qa/` – QA test koşum araçları
+
+Çalıştırılabilecek temel testler:
+
+```bash
+npm test
+npm run test:fcm
+```
+
+Not: Testler çalışmadan önce `.env` ve yerel test veritabanı hazırlanmalıdır. Bizim bilgisayarımızdaki `ulgen_test` kayıtları GitHub'a dahil değildir; testler arkadaşının kendi yerel veritabanında çalışır.
+
 ## 6. Bildirim kanalları
 
 Mevcut backend eşleşmesi:
