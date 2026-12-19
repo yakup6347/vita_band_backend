@@ -1972,7 +1972,7 @@ const runTests = async () => {
       assert.equal(r1.sent+r2.sent,3,'sahibin bir ve takipçinin iki kurulumu gönderilir');assert.equal(calls.length,3);assert.equal(seen.size,3,'idempotency anahtarı kurulumlar arasında çakışmaz');
       await run(rows.map(n=>n.id));assert.equal(calls.length,3,'sent kurulum ikinci kez gönderilmez');
       const android=calls.find(c=>c.token==='TEST-TOKEN-F-A').payload,ios=calls.find(c=>c.token==='TEST-TOKEN-F-I').payload;
-      assert.equal(android.android.priority,'high');assert.match(android.android.channel_id,/alerts_sound_vibrate/);assert.equal(android.android.visibility,'private');
+      assert.equal(android.android.priority,'high');assert.equal(android.android.channel_id,'ulgen_sos_sound_vibrate','SOS ayrı kanal grubunu kullanır');assert.equal(android.android.visibility,'private');
       assert.equal(ios.ios.push_type,'alert');assert.equal(ios.ios.priority,10);assert.equal(ios.ios.category,'ULGEN_EVENT');assert.equal(ios.ios.sound,'default');
       for(const c of calls){assert.ok(Object.values(c.payload.data).every(v=>typeof v==='string'));assert.equal(c.payload.data.event_id,event.id);assert.equal(c.payload.data.route,`/events/${event.id}`);}
       const list=(await api('/me/notifications',{token:F.token})).json.data.notifications;
@@ -2001,6 +2001,20 @@ const runTests = async () => {
       const fallRows=await notifications(fall.id);assert.equal(fallRows.filter(n=>n.delivery_stage==='emergency').length,2);assert.equal(fallRows.find(n=>n.delivery_stage==='countdown').status,'cancelled');
       await measure({heart_rate:145,level:2});
       const [[critical]]=await pool.execute("SELECT * FROM events WHERE user_id=? AND event_type='high_heart_rate' ORDER BY id DESC LIMIT 1",[U.id]);assert.ok((await notifications(critical.id)).some(n=>n.type==='critical'));
+      // Kanal eşleşmesi: kritik düşme ve kritik nabız alerts grubunda; tercih son eki alıcının tercihidir.
+      const chanFrom=async ids=>{const s=calls.length;await run(ids);return calls.slice(s).filter(c=>c.platform==='android');};
+      // (Takipçinin düşme bildirimi aşağıdaki izin iptali testinde kuyrukta kalmalı; yalnız sahibininki gönderilir.)
+      const fallCh=await chanFrom(fallRows.filter(n=>n.delivery_stage==='emergency' && String(n.recipient_user_id)===U.id).map(n=>n.id));
+      assert.equal(fallCh.length,1);assert.equal(fallCh[0].payload.android.channel_id,'ulgen_alerts_sound_vibrate','kritik düşme alerts');
+      const hrCh=await chanFrom((await notifications(critical.id)).filter(n=>n.type==='critical').map(n=>n.id));
+      // Kritik nabız geri sayım aşamasında yalnız sahibine bildirilir (§11).
+      assert.equal(hrCh.length,1);assert.equal(hrCh[0].token,'TEST-TOKEN-U');assert.equal(hrCh[0].payload.android.channel_id,'ulgen_alerts_sound_vibrate','kritik nabız alerts');
+      // safe_fall_test: is_test=true olay yalnız sahibine bildirilir; SOS kanal grubu korunur.
+      const testSos=(await api(`/me/devices/${d}/events`,{method:'POST',token:U.token,body:{event_key:'PUSH-TEST-SOS-1',event_type:'manual_sos',detected_at:iso(),activity_code:'safe_fall_test'}})).json.data.event;
+      assert.equal(testSos.is_test,true);const testRows=await notifications(testSos.id);
+      assert.ok(testRows.length>0);assert.ok(testRows.every(n=>String(n.recipient_user_id)===U.id),'test olayı takipçiye gitmez');
+      const testCh=await chanFrom(testRows.map(n=>n.id));assert.ok(testCh.length>0);
+      assert.ok(testCh.every(c=>c.token==='TEST-TOKEN-U' && c.payload.android.channel_id==='ulgen_sos_sound_vibrate'));
       // Kuyrukta beklerken izin iptali: liste/read ve gönderim aynı anda kapsamı yeniden denetler.
       const followerFall=fallRows.find(n=>n.delivery_stage==='emergency' && String(n.recipient_user_id)===F.id);
       await api(`/access/${invite.id}`,{method:'DELETE',token:U.token});

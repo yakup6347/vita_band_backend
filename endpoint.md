@@ -1834,8 +1834,8 @@ Response – yeni olay HTTP 201, aynı dönem veya aynı `event_key` HTTP 200. A
 ```
 
 - `deadline_at` = sunucunun olayı kabul ettiği an + `countdown_seconds`. `detected_at`'e göre hesaplanmaz; geç gelen olayın geri sayımı kısalmaz.
-- `manual_sos`: `countdown_seconds = 0`, `deadline_at = created_at`, `status = escalated`. Acil kişi bildirimleri hemen kuyruğa girer.
-- `activity_code = safe_fall_test` ise `is_test = true` olur. Geri sayım ve durum geçişleri normal işler (uygulama testi için), ancak **acil kişilere bildirim oluşturulmaz** ve olay `active_event_count`'a sayılmaz. Bu kural `manual_sos` için de geçerlidir.
+- `manual_sos`: `countdown_seconds = 0`, `deadline_at = created_at`, `status = escalated`. Bildirimler hemen kuyruğa girer; alıcılar olay sahibi ve olayın profiline kabul edilmiş, iptal edilmemiş izni olan takipçilerdir (§11). Acil kişi kaydı (§8) tek başına bildirim almaz.
+- `activity_code = safe_fall_test` ise `is_test = true` olur. Geri sayım ve durum geçişleri normal işler (uygulama testi için), ancak bildirim **yalnızca olay sahibine** gider, takipçilere gitmez (§11) ve olay `active_event_count`'a sayılmaz. Bu kural `manual_sos` için de geçerlidir.
 
 ### 7.2. Sunucunun ölçümden koşul değerlendirmesi
 
@@ -2424,6 +2424,7 @@ Kayıtta (10.1) doğrulama hatası `details` içinde ilgili alanı (`provider`, 
 - `type`: `sos` (manual_sos), `fall` (düşme), `critical` veya `warning`. `event_type` özgün olay türü; `severity` warning/critical önemidir. Eski countdown/emergency değerleri artık `delivery_stage` alanındadır; warning aşaması da vardır.
 - Sahip kendi bildirimini alabilir. Takipçiler yalnız olay profilinde kabul edilmiş, iptal edilmemiş erişimle alıcı olur; acil kişi kaydı tek başına yetki sağlamaz. Countdown ve test olayları yalnız sahibine gider. Yeni SMS kuyruğu oluşturulmaz.
 - Uyarılar varsayılan kapalıdır. Açıldığında warning olayları kuyruğa alınır; düşme uyarısında hem fall hem warning tercihi gerekir. Kritikleşme aynı olayda yeni aşamadır.
+- **Android bildirim kanalı** (`android.channel_id`): `ulgen_<grup>_<sound|silent>_<vibrate|still>`. Grup: `event_type = manual_sos` → `sos`; diğer kritik olaylar (düşme, nabız, SpO₂; geri sayım ve acil aşamaları) → `alerts`; uyarı seviyesi → `warnings`. Son ek alıcının `sound_enabled` / `vibration_enabled` tercihinden gelir. Toplam 12 kanal; uygulama hepsini önceden oluşturur. Test olayı (`is_test`) kanal grubunu değiştirmez. v1.16: `sos` grubu eklendi; önceden SOS `alerts` kanallarını kullanıyordu.
 - Olay/alıcı/aşama/kanal benzersizdir. Her aktif kurulum için ayrı teslim kaydı vardır. Warning→countdown→emergency aşamaları meşru güncellemelerdir; tek olay kimliğinde gruplanır.
 - İşçi gönderimden hemen önce erişimi, aktif hesabı, tercihi, token kuşağını ve süreyi yeniden doğrular. İptal sonrası yeni gönderim ve geçmiş bildirim okuması engellenir. Sağlayıcının önceden kabul ettiği mesaj geri çağrılamaz.
 - Kesin geçici hata en çok 5 denemeyle geri çekilir. Zaman aşımı/sonucu belirsiz gönderim otomatik tekrarlanmaz; token yenilemek de bu yasağı kaldırmaz. Kesin geçersiz token yalnız aynı kuşakla eşleşirse pasifleştirilip ham değeri temizlenir.

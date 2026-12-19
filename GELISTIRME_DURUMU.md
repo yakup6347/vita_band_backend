@@ -1,9 +1,9 @@
 # ÜLGEN Backend — Geliştirme durumu
 
-> **Son güncelleme:** 2026-12-17
-> **Kod:** v1.16.0 · **Şema:** `schema.sql` + `003`–`015` (27 tablo; 014 ve 015 gerçek veritabanlarına henüz uygulanmadı) · **Testler:** 29/29 · **Sözleşme kontrolü:** 26/26 · **QA:** tüm paketler v1.16 kurallarıyla güncellendi ve geçiyor (yük testi L5/L7 hariç, §2 madde 10)
+> **Son güncelleme:** 2026-12-19
+> **Kod:** v1.16.0 · **Şema:** `schema.sql` + `003`–`015` (27 tablo; `ulgen` ve `ulgen_test`'e uygulandı) · **Testler:** 29/29 · **Sözleşme kontrolü:** 26/26 · **QA:** tüm paketler geçiyor (yük testi L5/L7 hariç, §2 madde 10)
 >
-> Adım 1–14 tamam. Öncelikli açık işler: 014 ve 015'in `setup_local.sh` ile uygulanması (§2 madde 9), FCM ile gerçek Android testleri (Adım 10). Diğerleri §2'de.
+> Adım 1–14 tamam. 2026-12-19: SOS için ayrı Android kanalı (`ulgen_sos_*`) eklendi ve gerçek Android cihazda FCM ile SOS test bildirimi başarıyla alındı (§6 "14 ek"). Devralan geliştirici önce §5 "Güncel test ortamı" ve `DEVIR_KURULUM_REHBERI.md` dosyasını okumalı. Öncelikli açık işler: §3 kontrol listesinin kalanı (Adım 10), bildirim uçlarındaki eksikler (§2 madde 12).
 
 Bu dosya projenin durumunu, kararları, açık işleri ve sürüm geçmişini tutar. Diğer dokümanlar:
 - [README.md](README.md): kurulum ve komutlar.
@@ -25,13 +25,13 @@ Bu dosya projenin durumunu, kararları, açık işleri ve sürüm geçmişini tu
 | 7 | Profil eşikleri ve CFG senkronizasyonu | 1.9 | 009 | ✅ |
 | 8 | Olay yaşam döngüsü | 1.10 | 010 | ✅ |
 | 9 | Çoklu takip ilişkileri, anında iptal | 1.11 | — | ✅ |
-| 10 | Push bildirimleri | 1.12 | 011 | ⚠️ Backend tamam; sağlayıcı ve gerçek cihaz testleri bekliyor |
+| 10 | Push bildirimleri | 1.12 | 011 | ⚠️ FCM bağlı; gerçek Android'de SOS test bildirimi alındı (2026-12-19). §3 kontrol listesinin kalanı bekliyor |
 | 11 | Bileklik bağlantı durumu (BLE / aktarım ayrımı) | 1.13 | 012 | ✅ |
 | 12 | Hesap silme, uygulama sürümü, destek talepleri | 1.14 | 013 | ✅ |
-| 13 | QA turu (alt ajanlarla uç sözleşme testleri) ve düzeltmeler | 1.15 | 014 | ⚠️ Kod tamam; 014 gerçek `ulgen`/`ulgen_test`'e `setup_local.sh` ile uygulanmalı |
-| 14 | Firmware v4 uyumu (7 düşme yuvası, `general`/255, `level` opsiyonel, E paketleri) | 1.16 | 015 | ⚠️ Kod tamam; 015 yalnızca izole MySQL'de denendi |
+| 13 | QA turu (alt ajanlarla uç sözleşme testleri) ve düzeltmeler | 1.15 | 014 | ✅ |
+| 14 | Firmware v4 uyumu (7 düşme yuvası, `general`/255, `level` opsiyonel, E paketleri); SOS Android kanalı | 1.16 | 015 | ✅ |
 
-Her adımın kapanışında (Adım 13 ve 14 hariç: 014 ve 015 yalnızca izole MySQL'de denendi, gerçek veritabanlarına uygulanmayı bekliyor):
+Her adımın kapanışında:
 - yeni migration önce izole bir MySQL'de, sonra `setup_local.sh` ile gerçek `ulgen` ve `ulgen_test` veritabanlarına uygulandı (önce yedek alınarak);
 - testler yalnızca `ulgen_test` üzerinde çalıştırıldı.
 
@@ -39,7 +39,9 @@ Her adımın kapanışında (Adım 13 ve 14 hariç: 014 ve 015 yalnızca izole M
 
 1. **Push (Adım 10):**
    - FCM taşıyıcısı eklendi (`src/push/fcm.transport.js`, `GOOGLE_APPLICATION_CREDENTIALS` varsa `src/server.js` bağlar). Yalnızca Android hedefleniyor.
-   - `ENABLE_PUSH_WORKER=true` ile gerçek Android cihazda §3'teki kontrol listesi uygulanmalı.
+   - Bu cihazda `.env` içinde `GOOGLE_APPLICATION_CREDENTIALS` repo dışındaki Firebase servis hesabı dosyasını gösterir (proje `vita-band`, dosya izni 600). Dosya ve yolu repoya girmez; başka cihazda her geliştirici kendi kopyasını ve yolunu tanımlar.
+   - `ENABLE_PUSH_WORKER` `.env`'de yoktur (kapalı). Gerçek gönderim testinde yalnızca test sunucusu sürecine verilir: `DB_NAME=ulgen_test PORT=3001 ENABLE_PUSH_WORKER=true npm start`. Açmadan önce `ulgen_test`'te `queued`/`sending` bildirim kalmadığı doğrulanmalı; test bitince worker kapalı yeniden başlatılır.
+   - 2026-12-19: `manual_sos` + `safe_fall_test` (is_test) olayı gerçek Android telefona `ulgen_sos_sound_vibrate` kanalıyla ulaştı (yalnız olay sahibine, ilk denemede `sent`). §3'teki diğer maddeler bekliyor.
 2. **E-posta sağlayıcısı:** Yok. Geliştirmede kodlar sunucu günlüğüne yazılıyor (`src/services/mail.service.js`).
 3. **Hız sınırlama:** Şu uçlar için IP veya hesap bazlı sınır gerekli:
    - `/auth/login`, `/auth/forgot-password`, `/auth/verify-email/resend`;
@@ -61,9 +63,13 @@ Her adımın kapanışında (Adım 13 ve 14 hariç: 014 ve 015 yalnızca izole M
    - beklenmedik BLE kesintisi için push;
    - takipçinin bağlantı geçmişini görmesi;
    - giriş yapamayan kullanıcı için kimliksiz destek talebi.
-9. **Migration 014 ve 015'i uygulama:** `bash database/setup_local.sh` (root şifresi gerekir; yedek alır). 014 uygulanmazsa `last_seen_at` saniyeye yuvarlanır ve `sample_id` aksan duyarsız kalır. **015 uygulanmadan v1.16 kodu çalıştırılmamalı:** `general` satırları ve CHECK'ler yoktur, cihaz paketi 409 verebilir.
+9. **Migration 014 ve 015:** 2026-12-19'da `setup_local.sh` ile `ulgen` ve `ulgen_test`'e uygulandı. Başka cihazda kurulumda betik eksikleri kendisi uygular. **015 olmadan v1.16 kodu çalıştırılmamalı.**
 10. **Performans (QA L5/L7, kısmen çözüldü):** 300 bin ölçümlü bileklikte "son ölçüm", "son geçerli değerler" ve özet 0,5–3,4 sn'den birkaç ms'ye indi (sabit profil/bileklik kimliğiyle indeks ters taraması, `measurement.service.js` `newestRow`). Açık kalan: geçmiş listesinde `COUNT(*)` toplamı ve çok bileklikli kullanıcı kapsamı (ilk sayfa ~560 ms, profil kapsamı ~200 ms). Çözüm seçenekleri: `measurements.user_id` + `(user_id, measured_at)` indeksi (migration) veya toplamı yaklaşık/önbellekli vermek. QA L5/L7 bu yüzden kırmızıdır.
 11. **Güvenlik notu:** MySQL root/sudo şifresi sohbette paylaşıldı; değiştirilmesi önerildi. Şifre hiçbir dosyaya yazılmadı.
+12. **Bildirim uçlarındaki eksikler** (2026-12-19 incelemesi; geliştirilmedi): `GET /me/notifications` için okunmamış/tür/profil/tarih filtresi yok; okunmamış sayısı yok; toplu okundu işaretleme yok; silme/arşiv yok; bildirim görünümünde `is_test` ve Android `channel_id` yok (mobil QA kanalı API'den göremez); SOS için ayrı ses/titreşim tercihi yok.
+13. **Sürüm kararı:** SOS kanal ayrımı bir davranış değişikliğidir ama mobil ekiple v1.16 olarak anlaşıldığı için sürüm 1.16.0'da bırakıldı. Sonraki değişiklikte 1.17.0'a geçilebilir.
+14. **Test verisi notu:** `ulgen_test`'teki QA hesabı ve verisi `npm test` ile silinir (§5 "Güncel test ortamı"). `npm test` ve QA paketleri izole MySQL'de (3307) çalıştırılmalı.
+15. **Sunucu açılışında eski olaylar:** Geri sayım işçisi açılışta süresi geçmiş `pending` kritik olayları `escalated` yapar ve bildirim kuyruğuna ekler. `ulgen_test` gibi eski test verisi olan bir veritabanıyla sunucu açmadan önce bekleyen kritik olaylar kontrol edilmeli (2026-12-19'da 7 eski test olayı bu yolla yükseldi; alıcılarında FCM token'ı olmadığı için gönderim olmadı, 25 eski queued kayıt elle `cancelled` yapıldı).
 
 ## 3. Push: Android/iOS kontrol listesi
 
@@ -75,15 +81,15 @@ Her adımın kapanışında (Adım 13 ve 14 hariç: 014 ve 015 yalnızca izole M
   - Uygulama `/api/v1/events/{event_id}` ile güncel yetkiyi doğrular.
 - **Android:**
   - Öncelik: kritik high, uyarı normal; görünürlük private; etiket `event_ID`.
-  - Uygulama 8 kanal oluşturur: `ulgen_{alerts|warnings}_{sound|silent}_{vibrate|still}`.
+  - Uygulama 12 kanal oluşturur: `ulgen_{sos|alerts|warnings}_{sound|silent}_{vibrate|still}`. `manual_sos` → `sos`, diğer kritik → `alerts`, uyarı → `warnings` (endpoint.md §11).
 - **iOS:**
   - Öncelik: kritik 10, uyarı 5; kategori `ULGEN_EVENT`; thread/collapse kimliği `event_ID`.
   - Ses `default` veya `null`. Titreşim APNs ile ayrıca garanti edilmez.
 - **Teslim:** Sağlayıcının kabulü cihaza teslim anlamına gelmez. Cihaz tekrarları `notification_id` ile ayıklamalıdır.
 
 **Gerçek cihazda yapılacaklar** (Android ve iOS için cihaz, OS ve uygulama sürümü, sağlayıcı mesaj kimliği ve sonucu kaydedin; ham token rapora konmaz)
-- [ ] Sağlayıcı adaptörü, kimlik bilgileri, Android kanalları ve iOS bildirim yetkileri.
-- [ ] SOS, Düşme, Kritik ve isteğe bağlı Uyarı bildirimleri: ön planda, arka planda ve uygulama kapalıyken.
+- [x] Android: FCM adaptörü ve kimlik bilgisi (2026-12-19). [ ] Uygulamada 12 kanalın oluşturulması doğrulanmalı; iOS yok.
+- [ ] SOS, Düşme, Kritik ve isteğe bağlı Uyarı bildirimleri: ön planda, arka planda ve uygulama kapalıyken. (SOS test bildirimi bir kez alındı: 2026-12-19, olay 212; hangi uygulama durumunda olduğu ve kanal kaydı ayrıca not edilmeli.)
 - [ ] Bildirim izni verilmiş ve reddedilmiş durumlar; sessiz mod, ses ve titreşim tercihleri, sistem kanal ayarları.
 - [ ] Tıklayınca doğru olay ekranına gitme: soğuk açılış, oturum süresi dolması, erişim iptali.
 - [ ] Tekrar paketi, aşama yükselmesi, aynı hesap iki cihazda, çevrimdışı cihaz.
@@ -129,6 +135,12 @@ Kaynaklar: [Android bildirim kanalları](https://developer.android.com/develop/u
   - QA paketleri (`tests/qa/`) bu örneği bekler: `127.0.0.1:3307`, root soketi `QA_MYSQL_SOCKET` (varsayılan `/tmp/claude-1000/u3307.sock`), uygulama kullanıcısı `ulgen_app` / `QA_DB_PASSWORD` (varsayılan `testpass`, yalnızca bu atılabilir örnek için). `bash tests/qa/reset-db.sh qa_<alan>_test` veritabanını `schema.sql` + `003`–`015` ile kurar; 3306'ya bağlanmayı reddeder.
   - Socket yolu 107 karakteri aşmamalıdır.
   - İş bitince veri dizini silinir.
+- **Güncel test ortamı (2026-12-19, devir notu):**
+  - İş bırakılırken tüm sunucular (3000, 3001), trycloudflare tünelleri ve izole MySQL (3307) kapatıldı. Hiçbir arka plan süreci çalışmıyor.
+  - Test sunucusu: `DB_NAME=ulgen_test PORT=3001 npm start` (gerçek `ulgen` sunucusu 3000'de `npm start`). `.env`'deki değerleri süreç ortamı ezer; `.env` değiştirilmez.
+  - Uzaktan erişim: `cloudflared` kurulu (2026.12.2). `cloudflared tunnel --url http://localhost:3001` her çalıştırmada yeni bir `https://….trycloudflare.com` adresi verir; mobil base URL `<adres>/api/v1`. Eski adresler artık geçersizdir. Tünel açıkken API internete açıktır; gerçek `ulgen` (3000) için tünel açılmamalı.
+  - `ulgen_test` içeriği: 3 Aralık otomatik test fikstürleri (44 kullanıcı) + mobil QA hesabı `qa.mobil.1219@example.com` (user 250; şifre ekipte, repoya yazılmaz), profil 221, test bilekliği 173 (`QA-FCM-TEST-250-01`), FCM token kaydı 52, test SOS olayı 212 (`is_test`, `escalated`, açık bırakıldı; `PUT /me/events/212` `{"action":"resolve"}` ile kapatılabilir). Kuyrukta `queued`/`sending` bildirim yok.
+  - `ulgen_test` üzerinde `npm test` çalıştırılırsa bu QA verisi silinir. Testler için izole MySQL kullanılır (aşağıda); `tests/qa/reset-db.sh qa_<ad>_test` ile kurulup `DB_HOST=127.0.0.1 DB_PORT=3307 DB_NAME=qa_<ad>_test DB_USER=ulgen_app DB_PASSWORD=testpass npm test` ile çalıştırılır.
 - **Cihazlar arası aktarım (2026-12-03):**
   - Kaynak kod GitHub'dan gelir. Özel paket (`vitaband-OZEL-aktarim.zip`) gerçek `.env`, veritabanı yedeği ve yüklenen dosyaları içerir; GitHub'a yüklenmez ve yalnızca güvenilir kanaldan aktarılır.
   - Bu cihaza aktarımda `.env` birebir aynıydı. Dökümde yalnızca DB ekibinin örnek verisi vardı; yüklenmedi, migration ile ilerlendi. 5 sahipsiz test fotoğrafı kopyalanmadı.
@@ -241,11 +253,17 @@ Kaynaklar: [Android bildirim kanalları](https://developer.android.com/develop/u
 - Olay: telefon `activity_code` opsiyonel (255 → null). Telefonun fall ve manual_sos bildirimleri ayrıktır: gecikmeli (kuyruktan gelen) E,FALL daha yeni gözleme rağmen açılır; kapatılan fall olayından sonra yeni düşme yeni olay açar.
 - Migration 015 izole MySQL'de mevcut veriyle denendi: yalnız `general` satırları eklendi, eski satırlar ve sürümler değişmedi.
 
+**14 ek — SOS Android kanalı ve gerçek cihaz FCM testi (2026-12-19, v1.16):**
+- `src/services/push.payload.js`: `android.channel_id` grubu `manual_sos` → `sos`, diğer kritik → `alerts`, uyarı → `warnings`. Ses/titreşim son eki ve payload'ın diğer alanları değişmedi. Toplam 12 kanal (endpoint.md §11, `FCM_MOBIL_ENTEGRASYON_REHBERI.md` §4).
+- Testler: `tests/fcm.transport.test.js` (veritabanısız; SOS dört tercih kombinasyonu, kritik/uyarı türleri, kanal dışı alanların değişmediği), `tests/api.test.js` grup 25 (SOS kanalı, kritik düşme/nabız alerts, `safe_fall_test` yalnız sahibine). İzole MySQL'de 29/29, sözleşme 26/0, QA events/notifications 113/113, events/events 71/71, endpoints/events 86/86.
+- endpoint.md §7.1 alıcı ifadesi §11 ile tutarlı hâle getirildi (sahip + kabul edilmiş takipçi; test olayında yalnız sahip; acil kişi kaydı bildirim almaz).
+- Gerçek cihaz testi: `ulgen_test`, 3001 test sunucusu yalnız süreç ortamında `ENABLE_PUSH_WORKER=true`. User 250 ile `POST /me/devices/173/events` (`manual_sos`, `safe_fall_test`) → 201, `is_test=true`, `escalated`; tek bildirim (user 250, "TEST: SOS Çağrısı") FCM'e ilk denemede `sent`, telefonda alındı. Takipçi/acil kişi bildirimi 0. Test sonrası worker kapalı yeniden başlatıldı, kuyruk boş.
+
 ## 7. Sürüm geçmişi (API)
 
 | Sürüm | Değişiklik |
 |---|---|
-| 1.16 | Firmware v4 uyumu: `general` düşme yuvası (015), 7 yuvalı BLE paketi (ACT yok), yeni eşik aralıkları ve varsayılanlar, `level` opsiyonel + 5 sn kalıcılık kuralı, `fall_candidate` olay açmaz, telefon olayında `activity_code` opsiyonel, telefon fall ayrık olay, sync aktiviteden bağımsız |
+| 1.16 | Firmware v4 uyumu: `general` düşme yuvası (015), 7 yuvalı BLE paketi (ACT yok), yeni eşik aralıkları ve varsayılanlar, `level` opsiyonel + 5 sn kalıcılık kuralı, `fall_candidate` olay açmaz, telefon olayında `activity_code` opsiyonel, telefon fall ayrık olay, sync aktiviteden bağımsız; Android SOS kanalı `ulgen_sos_*` (2026-12-19) |
 | 1.15 | QA düzeltmeleri: surrogate şifre çökmesi (DoS) kapatıldı; JWT claim'leri zorunlu, canlıda `JWT_SECRET` zorunlu; >72 bayt şifre 401; e-posta aksan duyarlı (014); deadlock yeniden deneme; 422 yanıtlarında her zaman `details`; giriş eksik alan 422; `phone_number` E.164; ölçüm geçmişinde tarih/sayfa doğrulaması; `last_seen_at` milisaniye, `sample_id` aksan duyarlı (014); karakter sayımı kod noktası; dizi gövde 400 |
 | 1.14 | `DELETE /users/me` ve kişisel veri politikası; `GET /app/version` ve `X-App-*` sürüm kontrolü (426); `POST/GET /support/tickets`; yeni hata kodları `APP_UPDATE_REQUIRED` (426) ve `TOO_MANY_REQUESTS` (429) |
 | 1.13 | `POST/GET /me/devices/:id/status`, `GET /me/devices/:id/connection-events`; cihaz nesnelerine `connection` eklendi; heartbeat `last_status_at` alanını tazeler |

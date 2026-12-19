@@ -1,6 +1,6 @@
 # ÜLGEN FCM – Mobil Entegrasyon Rehberi
 
-Bu belge, Flutter uygulaması ile ÜLGEN Backend API v1.15 arasındaki push bildirim sözleşmesidir.
+Bu belge, Flutter uygulaması ile ÜLGEN Backend API v1.16 arasındaki push bildirim sözleşmesidir.
 
 ## 1. Genel akış
 
@@ -57,7 +57,7 @@ FCM mesajı Android için `notification` ve `data` alanlarını birlikte taşır
   },
   "android": {
     "priority": "high",
-    "channel_id": "ulgen_alerts_sound_vibrate",
+    "channel_id": "ulgen_sos_sound_vibrate",
     "tag": "event_25",
     "visibility": "private"
   }
@@ -82,9 +82,21 @@ Mobil uygulama bildirime dokunulduğunda `screen`, `route`, `event_id` ve `profi
 
 ## 4. Android kanal kimlikleri
 
-Backend aşağıdaki sabit kanal kimliklerini kullanır:
+Kanal kalıbı: `ulgen_<grup>_<sound|silent>_<vibrate|still>`
+
+| Olay | Kanal grubu |
+|---|---|
+| `event_type = manual_sos` | `sos` |
+| Kritik düşme, nabız ve SpO₂ (geri sayım ve acil aşamaları) | `alerts` |
+| Uyarı seviyesindeki olaylar (`severity = warning`) | `warnings` |
+
+Backend aşağıdaki 12 sabit kanal kimliğini kullanır:
 
 ```text
+ulgen_sos_sound_vibrate
+ulgen_sos_sound_still
+ulgen_sos_silent_vibrate
+ulgen_sos_silent_still
 ulgen_alerts_sound_vibrate
 ulgen_alerts_sound_still
 ulgen_alerts_silent_vibrate
@@ -95,9 +107,10 @@ ulgen_warnings_silent_vibrate
 ulgen_warnings_silent_still
 ```
 
-`alerts`, `severity=critical` bildirimler; `warnings`, `severity=warning` bildirimler içindir. `sound` ve `vibrate` bölümleri kullanıcının bildirim tercihlerinden üretilir. Mobil uygulama bu kanalları aynı kimliklerle önceden oluşturmalıdır.
-
-Kanal oluşturulduktan sonra Android ses/titreşim özelliklerini değiştirmediği için kanal kimlikleri değiştirilmemelidir.
+- `sound` / `silent` ve `vibrate` / `still` bölümleri alıcının bildirim tercihlerinden (`sound_enabled`, `vibration_enabled`) üretilir. Ayrı bir SOS tercihi yoktur; SOS da aynı ses/titreşim tercihlerini kullanır.
+- Test olayları (`is_test = true`, `safe_fall_test`) kanal grubunu değiştirmez; yalnızca olay sahibine gönderilir (§5).
+- Mobil uygulama 12 kanalın tamamını aynı kimliklerle önceden oluşturmalıdır. Kanal oluşturulduktan sonra Android ses/titreşim özelliklerini değiştirmediği için kanal kimlikleri değiştirilmemelidir.
+- v1.16 öncesinde SOS bildirimleri `ulgen_alerts_*` kanallarını kullanıyordu. Payload'daki diğer alanlar değişmedi; yalnızca `channel_id` eşleşmesi güncellendi.
 
 ## 5. Alıcı ve olay kuralları
 
